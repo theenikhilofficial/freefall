@@ -524,3 +524,42 @@ fn client_state_never_names_another_app() {
     c.send_state(vec![], Point { x: 1.0, y: 2.0 }, Some(APP)).unwrap();
     assert_eq!(brain.expect("client.state")["frontmost_app"], json!("FixtureApp"));
 }
+
+#[test]
+fn session_rings_are_bounded_and_drop_oldest() {
+    use freefall_client_core::session::{MAX_LABEL_ENTRIES, MAX_LOG_ENTRIES, MAX_RESULTS, MAX_SAID_ENTRIES};
+
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    for i in 0..(MAX_LABEL_ENTRIES + 10) {
+        brain.say("computer.label.updated", json!({"label": format!("L{i}")}));
+        c.pump(Duration::from_millis(50)).unwrap();
+    }
+    assert_eq!(c.labels.len(), MAX_LABEL_ENTRIES);
+    assert_eq!(c.labels.front().map(String::as_str), Some("L10"));
+    assert_eq!(
+        c.labels.back().map(String::as_str),
+        Some(format!("L{}", MAX_LABEL_ENTRIES + 9).as_str())
+    );
+
+    for i in 0..(MAX_SAID_ENTRIES + 5) {
+        brain.say("say", json!({"text": format!("S{i}")}));
+        c.pump(Duration::from_millis(50)).unwrap();
+    }
+    assert_eq!(c.said.len(), MAX_SAID_ENTRIES);
+    assert_eq!(c.said.front().map(String::as_str), Some("S5"));
+
+    for i in 0..(MAX_LOG_ENTRIES + 7) {
+        brain.say("error", json!({"code": "e", "message": format!("M{i}")}));
+        c.pump(Duration::from_millis(50)).unwrap();
+    }
+    assert_eq!(c.log.len(), MAX_LOG_ENTRIES);
+    assert!(c.log.front().unwrap().ends_with("M7"));
+
+    let cmds: Vec<Value> = (0..(MAX_RESULTS + 12))
+        .map(|i| json!({"cmd_id": format!("c{i}"), "line": "wait 0", "mode": "dry-run"}))
+        .collect();
+    command(&mut brain, &mut c, json!(cmds));
+    assert_eq!(c.results.len(), MAX_RESULTS);
+    assert_eq!(c.results.front().unwrap().cmd_id, "c12");
+    assert_eq!(c.results.back().unwrap().cmd_id, format!("c{}", MAX_RESULTS + 11));
+}

@@ -51,6 +51,17 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
+pub const MAX_LOG_ENTRIES: usize = 256;
+pub const MAX_SAID_ENTRIES: usize = 64;
+pub const MAX_LABEL_ENTRIES: usize = 64;
+pub const MAX_RESULTS: usize = 512;
+
+fn push_bounded<T>(ring: &mut VecDeque<T>, value: T, cap: usize) {
+    if ring.len() == cap {
+        ring.pop_front();
+    }
+    ring.push_back(value);
+}
 
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
@@ -72,11 +83,11 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
-    /// Local-only notes (never sent to the brain or a model).
-    pub log: Vec<String>,
-    pub said: Vec<String>,
-    pub labels: Vec<String>,
-    pub results: Vec<CommandResult>,
+    /// Local-only notes (never sent to the brain or a model). Bounded ring.
+    pub log: VecDeque<String>,
+    pub said: VecDeque<String>,
+    pub labels: VecDeque<String>,
+    pub results: VecDeque<CommandResult>,
 }
 
 impl<T: Transport> Client<T> {
@@ -99,10 +110,10 @@ impl<T: Transport> Client<T> {
             in_flight: Vec::new(),
             stopped: false,
             monitor: None,
-            log: Vec::new(),
-            said: Vec::new(),
-            labels: Vec::new(),
-            results: Vec::new(),
+            log: VecDeque::new(),
+            said: VecDeque::new(),
+            labels: VecDeque::new(),
+            results: VecDeque::new(),
         }
     }
 
@@ -179,14 +190,17 @@ impl<T: Transport> Client<T> {
         let plan = match privacy::plan_capture(&self.cfg.scope, bounds, &windows) {
             Ok(p) => p,
             Err(why) => {
-                self.log.push(format!("no frame: {why:?}"));
+                push_bounded(&mut self.log, format!("no frame: {why:?}"), MAX_LOG_ENTRIES);
                 return Ok(false);
             }
         };
         let frame = self.b.capture.grab(display, &plan)?;
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
-            self.log
-                .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
+            push_bounded(
+                &mut self.log,
+                format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")),
+                MAX_LOG_ENTRIES,
+            );
             return Ok(false);
         }
         self.seq += 1;
@@ -276,9 +290,13 @@ impl<T: Transport> Client<T> {
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
         match event {
             BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
-            BrainEvent::Label(l) => self.labels.push(l.label.clone()),
-            BrainEvent::Say(s) => self.said.push(s.text.clone()),
-            BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
+            BrainEvent::Label(l) => push_bounded(&mut self.labels, l.label.clone(), MAX_LABEL_ENTRIES),
+            BrainEvent::Say(s) => push_bounded(&mut self.said, s.text.clone(), MAX_SAID_ENTRIES),
+            BrainEvent::Error(e) => push_bounded(
+                &mut self.log,
+                format!("brain error {}: {}", e.code, e.message),
+                MAX_LOG_ENTRIES,
+            ),
             BrainEvent::Commands(c) => {
                 let mut results: Vec<CommandResult> = Vec::new();
                 for (i, cmd) in c.cmds.iter().enumerate() {
@@ -300,12 +318,18 @@ impl<T: Transport> Client<T> {
                     results.push(self.execute(cmd));
                 }
                 self.in_flight.clear();
-                self.results.extend(results.iter().cloned());
+                for r in &results {
+                    push_bounded(&mut self.results, r.clone(), MAX_RESULTS);
+                }
                 self.send(ev::COMMAND_RESULTS, &CommandResults { results })?;
             }
             BrainEvent::ConfirmRequest(r) => {
                 let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
-                self.log.push(format!("confirm {:?}: {}", approved, r.summary));
+                push_bounded(
+                    &mut self.log,
+                    format!("confirm {:?}: {}", approved, r.summary),
+                    MAX_LOG_ENTRIES,
+                );
                 self.send(
                     ev::CONFIRM_REPLY,
                     &ConfirmReply {
@@ -405,7 +429,11 @@ impl<T: Transport> Client<T> {
                 // the agent still holds before reporting the failure.
                 let released = self.release_input();
                 if !released.is_empty() {
-                    self.log.push(format!("released after a failed post: {released:?}"));
+                    push_bounded(
+                        &mut self.log,
+                        format!("released after a failed post: {released:?}"),
+                        MAX_LOG_ENTRIES,
+                    );
                 }
                 Err(e)
             }
@@ -421,7 +449,7 @@ impl<T: Transport> Client<T> {
         match self.b.input.release_all() {
             Ok(names) => names,
             Err(e) => {
-                self.log.push(format!("release failed: {e}"));
+                push_bounded(&mut self.log, format!("release failed: {e}"), MAX_LOG_ENTRIES);
                 Vec::new()
             }
         }
