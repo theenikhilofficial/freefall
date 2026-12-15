@@ -88,7 +88,7 @@
 
 ## Milestone 2 — Credential Manager + `settings.json`/config (COMPLETE & VERIFIED)
 - **Toolchain added:** `cargo-deny 0.22.3` installed via `cargo install cargo-deny --locked` (not in `winget`). With `C:\Program Files\Git\cmd` on `PATH`: `cargo deny --manifest-path clients/Cargo.toml check` → **`advisories ok, bans ok, licenses ok, sources ok`** (`DENY_RC=0`). Zero policy edits needed.
-- **Push status:** `git push -u origin windowsfall` returned `GH007: Your push would publish a private email address` (`[private email]`). Not forced or bypassed; user must either switch commit author email to their GitHub `noreply` address or relax email privacy at `https://github.com/settings/emails`.
+- **Push status:** Resolved using the GitHub `noreply` email (`237396861+theenikhilofficial@users.noreply.github.com`); all commits after `7709dd5` re-authored and pushed to `origin/windowsfall` (never `upstream`).
 - **Changes (zero new crates; only 3 official feature flags on pinned `windows = "=0.62.2"`):**
   - `clients/core/src/secrets.rs`: `KEY_PREFIX = "WindowsFall/"`, `KNOWN_KEY_NAMES`, `validate_key_name`, `credential_target`, `SecretValue` (redacted `Debug`, no `Display`/`Serialize`/`Clone`, volatile zero on `Drop`), `KeyStore` trait, `FakeKeyStore` (zeroes on `Drop`, names-only `Debug`), `child_environment` (`FREEFALL_APP_KEYS` names only, `FREEFALL_EXIT_WITH_APP=1`, `PYTHONUNBUFFERED=1`), pure-Rust `redact` (explicit secrets `>= 8` chars + `Bearer`/`Basic`/`sk-`/`AIza`/query params), `looks_like_secret_value`.
   - `clients/core/src/session.rs`: `push_log` routes every `Client::log` entry through `secrets::redact`; regression test `session_log_redacts_secret_shapes_in_brain_errors_and_confirms`.
