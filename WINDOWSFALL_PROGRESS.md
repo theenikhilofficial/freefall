@@ -86,6 +86,14 @@
   - Linux-target compile/e2e not run on Windows (only `freefall-linux` unit tests ran).
   - Real cloud/Ollama model run, secondary monitor (`\\.\DISPLAY5`), elevated/UAC foreground Esc-twice, non-US keyboard layout `VkKeyScanExW`, Drive mode via `runner.rs`, and Step 4 soak/failure-injection remain unverified.
 
+## Optional phase (gated — NOT started)
+- **Gate:** Do **not** start until all 10 scenarios in `WINDOWSFALL_ACCEPTANCE.md` are marked **PASS** **and** the user explicitly says `"start optional phase"`.
+- **Scope (WindowsFall-only extra, not macOS parity):**
+  - Client-side double finger-snap (or clap) DSP transient detector in the mic stream (no model, no network); off by default, opt-in in Settings and onboarding, mic indicator always visible while listening.
+  - Triggers only a push-to-talk style listening turn (and optionally one user-chosen allowed instant command such as `"open <app>"`); never bypasses the safety gate, mode, or confirmations, and never acts on model output by itself.
+  - Limits: tunable sensitivity, cooldown, max triggers per minute, no audio stored, idle CPU <= 1% (measured), plus a self-test playing recorded snaps and background noise (music, typing, speech) to report real false-trigger rate.
+  - Do not change `protocol/`. Do not build camera, hand-gesture, head-marking, or game-playing features; write a short RFC in `docs/` covering camera frames, consent, privacy, and model cost, then stop.
+
 ## Next step
 Wait for user `"next"` to start **Milestone 2 (Credential Manager + `settings.json`/config)**:
 - Windows Credential Manager store (`WindowsFall/<ENV_NAME>` via `CredWriteW`/`CredReadW`/`CredDeleteW`/`CredEnumerateW`, never storing keys in files/logs/env dumps).
