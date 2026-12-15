@@ -579,3 +579,34 @@ fn session_rings_are_bounded_and_drop_oldest() {
     assert_eq!(c.results.front().unwrap().cmd_id, "c12");
     assert_eq!(c.results.back().unwrap().cmd_id, format!("c{}", MAX_RESULTS + 11));
 }
+
+#[test]
+fn session_log_redacts_secret_shapes_in_brain_errors_and_confirms() {
+    let (client_end, brain_end) = mem_pair();
+    let mut brain = Brain(brain_end);
+    brain.say(
+        "session.created",
+        json!({"session": "s_redact", "brain": "freefall/0.2"}),
+    );
+    brain.say(
+        "error",
+        json!({"code": "auth", "message": "bad key sk-logleak-1234567890abcd Bearer tok_secret_987654"}),
+    );
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "cf_1", "summary": "POST https://x.test?api_key=querysecret123", "countdown_s": 5.0}),
+    );
+    let mut c = Client::new(
+        ClientConfig::new("windowsfall/0.1"),
+        client_end,
+        fakes::backends(None).0,
+    );
+    c.start(Duration::from_secs(1)).unwrap();
+    c.pump(Duration::from_secs(1)).unwrap();
+    c.pump(Duration::from_secs(1)).unwrap();
+    let joined = c.log.iter().cloned().collect::<Vec<_>>().join("\n");
+    for secret in ["sk-logleak-1234567890abcd", "tok_secret_987654", "querysecret123"] {
+        assert!(!joined.contains(secret), "session log leaked {secret}: {joined}");
+    }
+    assert!(joined.contains("[redacted]"), "{joined}");
+}

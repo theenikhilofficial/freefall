@@ -18,6 +18,7 @@ use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
+use crate::secrets;
 use crate::transport::{Incoming, Transport};
 
 #[derive(Debug, Clone)]
@@ -61,6 +62,10 @@ fn push_bounded<T>(ring: &mut VecDeque<T>, value: T, cap: usize) {
         ring.pop_front();
     }
     ring.push_back(value);
+}
+
+fn push_log(ring: &mut VecDeque<String>, msg: String) {
+    push_bounded(ring, secrets::redact(&msg, &[]), MAX_LOG_ENTRIES);
 }
 
 pub struct Client<T: Transport> {
@@ -190,16 +195,15 @@ impl<T: Transport> Client<T> {
         let plan = match privacy::plan_capture(&self.cfg.scope, bounds, &windows) {
             Ok(p) => p,
             Err(why) => {
-                push_bounded(&mut self.log, format!("no frame: {why:?}"), MAX_LOG_ENTRIES);
+                push_log(&mut self.log, format!("no frame: {why:?}"));
                 return Ok(false);
             }
         };
         let frame = self.b.capture.grab(display, &plan)?;
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
-            push_bounded(
+            push_log(
                 &mut self.log,
                 format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")),
-                MAX_LOG_ENTRIES,
             );
             return Ok(false);
         }
@@ -292,11 +296,7 @@ impl<T: Transport> Client<T> {
             BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
             BrainEvent::Label(l) => push_bounded(&mut self.labels, l.label.clone(), MAX_LABEL_ENTRIES),
             BrainEvent::Say(s) => push_bounded(&mut self.said, s.text.clone(), MAX_SAID_ENTRIES),
-            BrainEvent::Error(e) => push_bounded(
-                &mut self.log,
-                format!("brain error {}: {}", e.code, e.message),
-                MAX_LOG_ENTRIES,
-            ),
+            BrainEvent::Error(e) => push_log(&mut self.log, format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
                 let mut results: Vec<CommandResult> = Vec::new();
                 for (i, cmd) in c.cmds.iter().enumerate() {
@@ -325,11 +325,7 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::ConfirmRequest(r) => {
                 let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
-                push_bounded(
-                    &mut self.log,
-                    format!("confirm {:?}: {}", approved, r.summary),
-                    MAX_LOG_ENTRIES,
-                );
+                push_log(&mut self.log, format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
                     &ConfirmReply {
@@ -429,11 +425,7 @@ impl<T: Transport> Client<T> {
                 // the agent still holds before reporting the failure.
                 let released = self.release_input();
                 if !released.is_empty() {
-                    push_bounded(
-                        &mut self.log,
-                        format!("released after a failed post: {released:?}"),
-                        MAX_LOG_ENTRIES,
-                    );
+                    push_log(&mut self.log, format!("released after a failed post: {released:?}"));
                 }
                 Err(e)
             }
@@ -449,7 +441,7 @@ impl<T: Transport> Client<T> {
         match self.b.input.release_all() {
             Ok(names) => names,
             Err(e) => {
-                push_bounded(&mut self.log, format!("release failed: {e}"), MAX_LOG_ENTRIES);
+                push_log(&mut self.log, format!("release failed: {e}"));
                 Vec::new()
             }
         }
