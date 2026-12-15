@@ -4,8 +4,8 @@
 
 - **Last updated:** 2026-12-16
 - **Repo root:** `D:\wf` (fork `https://github.com/theenikhilofficial/freefall.git`, upstream `https://github.com/walidboulanouar/freefall.git`)
-- **Active branch:** `windowsfall` (branched from `main` at `7709dd5`)
-- **Current milestone:** **M1 (WindowsFall rename) COMPLETE & VERIFIED** → ready for **M2 (Credential Manager + `settings.json`/config)** on user `"next"`.
+- **Active branch:** `windowsfall` (branched from `main` at `7709dd5`; **not yet pushed** — GitHub rejected `git push -u origin windowsfall` with `GH007` private email protection)
+- **Current milestone:** **M2 (Credential Manager + `settings.json`/config) COMPLETE & VERIFIED** → ready for **M3 (Brain process manager + tray icon)** on user `"next"`.
 - **Toolchain verified on this PC (Windows 11 Home Single Language `10.0.26300`, x64):**
   - `git version 2.56.1.windows.2` (`C:\Program Files\Git\cmd\git.exe`)
   - `rustup 1.29.3`, `rustc 1.100.1`, `cargo 1.100.1`, `clippy 0.1.100`, `rustfmt 1.11.0-stable` (`stable-x86_64-pc-windows-msvc`; no `rust-toolchain` file in repo, satisfies `>= 1.85`)
@@ -81,10 +81,38 @@
   - Persistent 5-minute idle CPU/handle/thread measurement does **not** apply yet because M1 is a one-shot CLI with no background tray/daemon; persistent idle measurement begins in **M3**.
   - Capture and microphone when idle: N/A in M1 (no persistent process; microphone capture doesn't exist until M5; capture stops when the CLI run exits).
 - **Not run / missing tools:**
-  - `cargo deny`: **`cargo-deny` is not installed** on this PC (`error: no such command: deny`).
+  - `cargo deny`: **`cargo-deny 0.22.3`** installed later (see M2 below).
   - MSI build/install (`build-msi.ps1` / `WindowsFall.wxs`) not executed yet (scheduled for M13).
   - Linux-target compile/e2e not run on Windows (only `freefall-linux` unit tests ran).
-  - Real cloud/Ollama model run, secondary monitor (`\\.\DISPLAY5`), elevated/UAC foreground Esc-twice, non-US keyboard layout `VkKeyScanExW`, Drive mode via `runner.rs`, and Step 4 soak/failure-injection remain unverified.
+  - Real cloud/Ollama model run, second monitor (`\\.\DISPLAY5`), elevated/UAC foreground Esc-twice, non-US keyboard layout `VkKeyScanExW`, Drive mode via `runner.rs`, and Step 4 soak/failure-injection remain unverified.
+
+## Milestone 2 — Credential Manager + `settings.json`/config (COMPLETE & VERIFIED)
+- **Toolchain added:** `cargo-deny 0.22.3` installed via `cargo install cargo-deny --locked` (not in `winget`). With `C:\Program Files\Git\cmd` on `PATH`: `cargo deny --manifest-path clients/Cargo.toml check` → **`advisories ok, bans ok, licenses ok, sources ok`** (`DENY_RC=0`). Zero policy edits needed.
+- **Push status:** `git push -u origin windowsfall` returned `GH007: Your push would publish a private email address` (`[private email]`). Not forced or bypassed; user must either switch commit author email to their GitHub `noreply` address or relax email privacy at `https://github.com/settings/emails`.
+- **Changes (zero new crates; only 3 official feature flags on pinned `windows = "=0.62.2"`):**
+  - `clients/core/src/secrets.rs`: `KEY_PREFIX = "WindowsFall/"`, `KNOWN_KEY_NAMES`, `validate_key_name`, `credential_target`, `SecretValue` (redacted `Debug`, no `Display`/`Serialize`/`Clone`, volatile zero on `Drop`), `KeyStore` trait, `FakeKeyStore` (zeroes on `Drop`, names-only `Debug`), `child_environment` (`FREEFALL_APP_KEYS` names only, `FREEFALL_EXIT_WITH_APP=1`, `PYTHONUNBUFFERED=1`), pure-Rust `redact` (explicit secrets `>= 8` chars + `Bearer`/`Basic`/`sk-`/`AIza`/query params), `looks_like_secret_value`.
+  - `clients/core/src/session.rs`: `push_log` routes every `Client::log` entry through `secrets::redact`; regression test `session_log_redacts_secret_shapes_in_brain_errors_and_confirms`.
+  - `clients/core/src/settings.rs`: versioned `Settings` (`schema_version = 1`, safe defaults: `Demo`, `dry-run`, `speak_replies = false`, `disclosure_accepted = false`, loopback `brain_url`), unknown non-secret fields preserved in `extra`, recursive rejection of key-like field names (`api_key`, `apiKey`, `secret`, `token`, `password`, `credential`, `OPENAI_API_KEY`, etc. — allowing `hotkey`, `keyboard_layout`, `ptt_shortcut`) and secret-shaped values without echoing values in errors or `Debug`, `write_atomic` (unique `create_new` sibling temp + `sync_all` + `rename` + cleanup on error).
+  - `clients/windows/Cargo.toml`: added `Win32_Security_Authorization`, `Win32_Security_Credentials`, `Win32_System_Console` on pinned `windows = "=0.62.2"`.
+  - `clients/windows/src/win/secrets.rs`: `CredentialStore` (`CredWriteW`/`CredReadW`/`CredDeleteW`/`CredEnumerateW` under `WindowsFall/<NAME>`, `CRED_PERSIST_LOCAL_MACHINE`, 2560-byte cap, volatile buffer wipe) + `read_secret_stdin` (disables `ENABLE_ECHO_INPUT` on interactive consoles with `EchoGuard` restore).
+  - `clients/windows/src/win/storage.rs`: `data_dir()` / `settings_path()` (`%LOCALAPPDATA%\WindowsFall\settings.json`) and `ensure_private_dir()` applying protected current-user-only NTFS DACL (`D:P(A;OICI;FA;;;<USER_SID>)`).
+  - `clients/windows/src/keys_cli.rs` + `clients/windows/src/lib.rs`: `windowsfall keys set|status|delete [NAME]` (refuses key in argv, reads stdin without echo, prints only `saved`/`present`/`absent`/`deleted`).
+- **Tests touching real Credential Manager / filesystem (none touch mouse, keyboard hooks, or screen):**
+  - `win::secrets::tests::real_credential_manager_round_trips_throwaway_target_and_deletes_it` (creates and deletes `WindowsFall/TEST_<pid>_<nanos>`).
+  - `win::storage::tests::ensure_private_dir_sets_protected_current_user_only_dacl` (creates and deletes `%TEMP%\windowsfall-dacl-test-*`, verifies `D:P`, current SID present, no `WD`/`BU`).
+  - `windowsfall.exe keys set|status|delete TEST_CLI_<pid>` smoke test (piped stdin, deleted in `finally`, `LEAK_DETECTED=FALSE`).
+- **Verified on real Windows 11:**
+  - `cargo fmt --manifest-path clients/Cargo.toml --all -- --check`: PASS.
+  - `cargo clippy --locked --manifest-path clients/Cargo.toml --workspace --all-targets -- -D warnings`: PASS.
+  - `cargo test --locked --manifest-path clients/Cargo.toml` (`FREEFALL_PYTHON=D:\wf\.venv\Scripts\python.exe`): **134/134 PASS** (`32` core unit + `6` `brain_e2e` + `17` `session_fake` + `3` `spec` + `26` linux unit + `49` windows unit incl. real CredMan & DACL + `1` `brain_platform`; `e2e_windows` skipped without `FREEFALL_WINDOWS_E2E=1`).
+  - `cargo deny --manifest-path clients/Cargo.toml check`: PASS (`advisories ok, bans ok, licenses ok, sources ok`).
+  - `D:\wf\.venv\Scripts\python.exe -m pytest -p no:cacheprovider tests/test_protocol_spec.py`: **10/10 PASS** (`0.48s`).
+  - Release build: PASS (`C:\ft\release\windowsfall.exe` = `1,043,968` bytes).
+  - Real `windowsfall.exe keys` smoke test: `set` (`0`), argv refusal (`2`), `status <name>` (`present`), `status` (all 5 known keys `absent`), `delete` (`deleted`), `status <name>` (`absent`), `LEAK_DETECTED=FALSE`.
+- **Measured process snapshot (M2 one-shot CLI — no daemon/tray yet):**
+  - `windowsfall.exe keys status`: `Exit=0`, `ElapsedMs=18`, `PrivBytes=1,306,624` (~1.25 MB), `WS=6,205,440` (~5.92 MB), `Handles=86`, `Threads=4`, `CpuSec=0.0156`.
+  - Persistent 5-minute idle measurement starts in **M3** (tray + brain manager). Capture/mic when idle: N/A (not running).
+- **Not run in M2:** `e2e_windows` (unchanged capture/UIA/hooks/input code; skipped until user requests desktop test with mouse still), `build-msi.ps1` (M13), real brain launch with CredMan key (M3).
 
 ## Optional phase (gated — NOT started)
 - **Gate:** Do **not** start until all 10 scenarios in `WINDOWSFALL_ACCEPTANCE.md` are marked **PASS** **and** the user explicitly says `"start optional phase"`.
@@ -95,7 +123,7 @@
   - Do not change `protocol/`. Do not build camera, hand-gesture, head-marking, or game-playing features; write a short RFC in `docs/` covering camera frames, consent, privacy, and model cost, then stop.
 
 ## Next step
-Wait for user `"next"` to start **Milestone 2 (Credential Manager + `settings.json`/config)**:
-- Windows Credential Manager store (`WindowsFall/<ENV_NAME>` via `CredWriteW`/`CredReadW`/`CredDeleteW`/`CredEnumerateW`, never storing keys in files/logs/env dumps).
-- OS-neutral settings schema, atomic write, and validation in `clients/core` with unit tests; `%LOCALAPPDATA%\WindowsFall\settings.json` with restrictive per-user NTFS DACL on Windows.
-- Consider installing `cargo-deny` (ask user first) so `cargo deny` runs before future commits.
+Wait for user `"next"` to start **Milestone 3 (Brain process manager + tray icon)**:
+- Brain manager: bundled/venv Python, loopback probe, Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, capped exponential backoff with jitter, crash-loop limit 5, redacted rotated `brain.log`, passes only `KNOWN_KEY_NAMES` from `CredentialStore` via `child_environment`.
+- Tray icon: single instance, states (`idle`, `listening`, `thinking`, `acting`, `paused`), tooltip, `Stop`, `Quit`. Begin 5-minute idle CPU/memory/handle/thread measurement here.
+- Also resolve GitHub `GH007` private-email push block when user chooses how to handle commit author email.
