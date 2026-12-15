@@ -55,8 +55,10 @@ pub fn disclosure(a: &Args) -> String {
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("keys") {
-        return run_keys_cli(&args[1..]);
+    match args.first().map(String::as_str) {
+        Some("keys") => return run_keys_cli(&args[1..]),
+        Some("tray") | Some("--tray") => return run_tray_cli(&args[1..]),
+        _ => {}
     }
     let a = match runner::parse_args(&args) {
         Ok(a) => a,
@@ -91,6 +93,167 @@ fn run_keys_cli(args: &[String]) -> i32 {
 #[cfg(not(windows))]
 fn run_keys_cli(_: &[String]) -> i32 {
     eprintln!("Windows Credential Manager is available on Windows only");
+    2
+}
+
+#[cfg(windows)]
+fn run_tray_cli(args: &[String]) -> i32 {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    use freefall_client_core::brain::TrayState;
+    use freefall_client_core::settings::Settings;
+
+    let _single = match win::tray::SingleInstance::acquire() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let dir = match win::storage::data_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    if let Err(e) = win::storage::ensure_private_dir(&dir) {
+        eprintln!("{e}");
+        return 1;
+    }
+    let mut settings = match Settings::load(&dir.join("settings.json")) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let Some(val) = it.next() else {
+            eprintln!("{flag} needs a value");
+            return 2;
+        };
+        match flag.as_str() {
+            "--brain" => settings.brain_url = val.clone(),
+            "--provider" => settings.provider = val.clone(),
+            "--model" => settings.model = val.clone(),
+            other => {
+                eprintln!("unknown tray argument: {other}");
+                return 2;
+            }
+        }
+    }
+    if let Err(e) = settings.validate() {
+        eprintln!("{e}");
+        return 2;
+    }
+
+    let brain_cfg = match win::brain::BrainConfig::new(settings.brain_url, settings.provider, settings.model) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+
+    let monitor = match win::monitor::Monitor::start() {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let stop_event = monitor.stop_event();
+    let stop_req = Arc::new(AtomicBool::new(false));
+    let quit_req = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let stop_ev1 = Arc::clone(&stop_event);
+    let stop_req1 = Arc::clone(&stop_req);
+    let wake1 = Arc::clone(&wake);
+    let on_stop = move || {
+        stop_req1.store(true, Ordering::SeqCst);
+        stop_ev1.signal();
+        let (lock, cv) = &*wake1;
+        if let Ok(mut g) = lock.lock() {
+            *g = true;
+            cv.notify_all();
+        }
+    };
+
+    let stop_ev2 = Arc::clone(&stop_event);
+    let quit_req2 = Arc::clone(&quit_req);
+    let wake2 = Arc::clone(&wake);
+    let on_quit = move || {
+        quit_req2.store(true, Ordering::SeqCst);
+        stop_ev2.signal();
+        let (lock, cv) = &*wake2;
+        if let Ok(mut g) = lock.lock() {
+            *g = true;
+            cv.notify_all();
+        }
+    };
+
+    let tray = match win::tray::TrayHandle::start(TrayState::Idle, "starting brain".into(), on_stop, on_quit) {
+        Ok(t) => Arc::new(t),
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let tray_status = Arc::clone(&tray);
+    let mut supervisor = Some(win::brain::BrainSupervisor::start(
+        brain_cfg,
+        Arc::new(win::secrets::CredentialStore),
+        move |status| match status {
+            win::brain::SupervisorStatus::Running { port, .. } => {
+                tray_status.set_state(TrayState::Idle, format!("brain ready on :{port}"));
+            }
+            win::brain::SupervisorStatus::ExternalRunning(msg) => {
+                tray_status.set_state(TrayState::Idle, msg);
+            }
+            win::brain::SupervisorStatus::Error(msg) => {
+                tray_status.set_state(TrayState::Paused, msg);
+            }
+        },
+    ));
+
+    let mut paused = false;
+    loop {
+        if quit_req.load(Ordering::SeqCst) {
+            break;
+        }
+        if !paused && (stop_req.swap(false, Ordering::SeqCst) || monitor.is_stopped()) {
+            paused = true;
+            if let Some(mut sup) = supervisor.take() {
+                sup.stop();
+            }
+            tray.set_state(TrayState::Paused, "stopped");
+            continue;
+        }
+        if paused {
+            let (lock, cv) = &*wake;
+            if let Ok(g) = lock.lock() {
+                let _ = cv.wait_timeout(g, Duration::from_secs(1));
+            }
+        } else {
+            let _ = monitor.wait_for_stop(Duration::from_secs(1));
+        }
+    }
+    if let Some(mut sup) = supervisor.take() {
+        sup.stop();
+    }
+    drop(tray);
+    drop(monitor);
+    0
+}
+
+#[cfg(not(windows))]
+fn run_tray_cli(_: &[String]) -> i32 {
+    eprintln!("WindowsFall tray mode is available on Windows only");
     2
 }
 

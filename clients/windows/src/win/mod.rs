@@ -2,6 +2,7 @@
 //! make lives in the OS-neutral modules next to this one, tested on any OS.
 
 pub mod ax;
+pub mod brain;
 pub mod capture;
 pub mod input;
 pub mod jpeg;
@@ -9,6 +10,7 @@ pub mod monitor;
 pub mod probe;
 pub mod secrets;
 pub mod storage;
+pub mod tray;
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;
