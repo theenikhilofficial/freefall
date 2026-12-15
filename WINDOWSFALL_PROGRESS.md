@@ -4,8 +4,8 @@
 
 - **Last updated:** 2026-12-16
 - **Repo root:** `D:\wf` (fork `https://github.com/theenikhilofficial/freefall.git`, upstream `https://github.com/walidboulanouar/freefall.git`)
-- **Active branch:** `windowsfall` (branched from `main` at `7709dd5`; **not yet pushed** — GitHub rejected `git push -u origin windowsfall` with `GH007` private email protection)
-- **Current milestone:** **M2 (Credential Manager + `settings.json`/config) COMPLETE & VERIFIED** → ready for **M3 (Brain process manager + tray icon)** on user `"next"`.
+- **Active branch:** `windowsfall` (branched from `main` at `7709dd5`, tracking `origin/windowsfall`, re-authored to `237396861+theenikhilofficial@users.noreply.github.com`)
+- **Current milestone:** **M3 (Brain process manager + tray icon) COMPLETE & VERIFIED** → ready for **M4 (Push-to-talk hotkey + Esc-twice integration)** on user `"next"`.
 - **Toolchain verified on this PC (Windows 11 Home Single Language `10.0.26300`, x64):**
   - `git version 2.56.1.windows.2` (`C:\Program Files\Git\cmd\git.exe`)
   - `rustup 1.29.3`, `rustc 1.100.1`, `cargo 1.100.1`, `clippy 0.1.100`, `rustfmt 1.11.0-stable` (`stable-x86_64-pc-windows-msvc`; no `rust-toolchain` file in repo, satisfies `>= 1.85`)
@@ -114,6 +114,41 @@
   - Persistent 5-minute idle measurement starts in **M3** (tray + brain manager). Capture/mic when idle: N/A (not running).
 - **Not run in M2:** `e2e_windows` (unchanged capture/UIA/hooks/input code; skipped until user requests desktop test with mouse still), `build-msi.ps1` (M13), real brain launch with CredMan key (M3).
 
+## Milestone 3 — Brain process manager + tray icon (COMPLETE & VERIFIED)
+- **Git push blocker resolved (Option B):**
+  - Local safety branch `backup-before-reauthor` created (not pushed).
+  - Repo `user.email` set to `237396861+theenikhilofficial@users.noreply.github.com` (`user.name` kept `theenikhilofficial`).
+  - Re-authored all 13 commits after upstream `7709dd5`; `git diff backup-before-reauthor HEAD` was empty; pushed to `origin/windowsfall` (`0d8d2c7`, never `upstream`).
+  - Removed the personal email note from `WINDOWSFALL_PROGRESS.md` in `a80239c` (pushed); `git grep -n -i "gmail"` now shows only upstream Gmail-app hits in `src/freefall/safety/gate.py` and `tests/test_app_notes.py`.
+- **Changes (zero new crates; 3 official feature flags on pinned `windows = "=0.62.2"`):**
+  - `clients/core/src/brain.rs`: `PROVIDERS` catalog + `brain_spec`, `loopback_host_port`, `discover_python` (bundled `<install>\brain\python\python.exe` first, then `.venv\Scripts\python.exe` walking `cwd` and `exe_dir` ancestors, flags `-I -B -u -m freefall.cli serve ...`, zero keys on argv, never falls back to `PATH`), `explain_startup_failure`, `RestartPolicy` (`1s` base, `30s` cap, `±20%` jitter, `max_restarts = 5`, `60s` stable reset) + `supervise_loop` with `Clock`/`SupervisedChild` fakes, `LogRotator` (`2 MiB`, `3` files, `7 day` age cap, redacted), `TrayState` (`Idle`/`Listening`/`Thinking`/`Acting`/`Paused`, 127-char redacted tooltip).
+  - `clients/windows/Cargo.toml`: added `Win32_System_Diagnostics_ToolHelp`, `Win32_System_JobObjects`, `Win32_UI_Shell`.
+  - `clients/windows/src/win/brain.rs`: `JobObject` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), `CREATE_NO_WINDOW`, `is_port_listening` (leaves external process alone without pushing keys), `CredentialStore` read of `KNOWN_KEY_NAMES` passed strictly via `child_environment`, stdin exit-with-app pipe, redacted rotating `%LOCALAPPDATA%\WindowsFall\logs\brain.log` (protected user-only DACL), `BrainSupervisor` background restart thread.
+  - `clients/windows/src/win/tray.rs`: `SingleInstance` (`Local\WindowsFall.SingleInstance` mutex), 5 procedural 16×16 ARGB state `HICON`s drawn in code (`CreateDIBSection` + `CreateIconIndirect`, no downloads), hidden window + `Shell_NotifyIconW` on dedicated thread with **zero `SetTimer` polling**, right-click menu (`Stop`, `Quit`, disabled state header), full handle cleanup on every path.
+  - `clients/windows/src/lib.rs`: `windowsfall tray` (and `--tray`) wiring `SingleInstance`, `Settings`, `Monitor` (Esc-twice hook thread), `TrayHandle`, and `BrainSupervisor`. Blocks on `StopEvent` / `Condvar` (`1 s` max wait, no spin after Esc-twice).
+- **Verified on real Windows 11:**
+  - `cargo fmt --manifest-path clients/Cargo.toml --all -- --check`: PASS.
+  - `cargo clippy --locked --manifest-path clients/Cargo.toml --workspace --all-targets -- -D warnings`: PASS (fixed `while let` in `win/tray.rs` and `cwd`-ancestor walk in `discover_python`).
+  - `cargo test --locked --manifest-path clients/Cargo.toml` (`FREEFALL_PYTHON=D:\wf\.venv\Scripts\python.exe`): **143/143 PASS** (`37` core unit + `6` `brain_e2e` + `17` `session_fake` + `3` `spec` + `26` linux unit + `53` windows unit incl. `single_instance`, `tray_starts_updates_states_dispatches_stop_and_cleans_up`, `port_already_in_use_returns_external_without_killing_it`, and `brain_starts_with_secret_redacted_and_stop_works_even_when_suspended` in `1.02s` + `1` `brain_platform`).
+  - `cargo deny --manifest-path clients/Cargo.toml check`: PASS (`advisories ok, bans ok, licenses ok, sources ok`).
+  - `D:\wf\.venv\Scripts\python.exe -m pytest -p no:cacheprovider tests/test_protocol_spec.py`: **10/10 PASS** (`0.50s`).
+  - Release build: PASS (`C:\ft\release\windowsfall.exe` = `1,356,800` bytes).
+  - Single-instance check: second `windowsfall.exe tray` exited `rc=1` with `WindowsFall is already running.`.
+  - Job Object kill-on-close check: force-killing `windowsfall.exe` (`Stop-Process -Force`) terminated **all 3** child/grandchild processes (venv stub `python.exe` + `conhost.exe` + real interpreter `python.exe`): `TREE_TOTAL_TRACKED=3`, `SURVIVING_AFTER_KILL=0`, `PORT_BUSY=False`.
+  - `brain.log` directory DACL verified: `D:PAI(A;OICI;FA;;;S-1-5-21-2784079124-3240199963-2366040090-1001)` (protected, current user SID only).
+- **Measured idle resources (5 minutes, `300.15 s`, `24` logical CPUs, real Windows 11):**
+  - `windowsfall.exe tray` (`PID 6208`):
+    - Start: `PrivBytes=2,588,672` (~2.47 MB), `WS=13,328,384`, `Handles=217`, `Threads=10`, `CpuSec=0.015625`
+    - Mid (150 s): `PrivBytes=2,490,368`, `WS=13,295,616`, `Handles=216`, `Threads=7`, `CpuSec=0.0625`
+    - End (300 s): `PrivBytes=2,523,136` (~2.41 MB), `WS=13,500,416`, `Handles=215`, `Threads=8`, `CpuSec=0.078125`
+    - Average CPU over `300.15 s`: **`0.0009%`** (`0.0625 s` delta) — well under `< 1%`.
+  - Direct child venv stub (`D:\wf\.venv\Scripts\python.exe`, `PID 31440`):
+    - Start: `PrivBytes=888,832`, `WS=4,489,216`, `Handles=63`, `Threads=3`, `CpuSec=0`
+    - End (300 s): `PrivBytes=892,928`, `WS=4,571,136`, `Handles=63`, `Threads=3`, `CpuSec=0` (`0%` delta)
+  - Separate 1 s snapshot of grandchild real interpreter (`python.exe`, `PID 21832`): `PrivBytes=27,557,888` (~26.28 MB), `WS=37,896,192` (~36.14 MB), `Handles=181`, `Threads=6` (300 s CPU delta of grandchild was not separately tracked during the first run).
+  - Capture / microphone when idle: **`IDLE_CHECK_CAPTURE_MIC_MODS=NONE`** (no `Graphics.Capture`, `Windows.Media`, `mmdevapi`, or `AudioSes` modules loaded in `windowsfall.exe`).
+- **Not run in M3:** live desktop Esc-twice hook test while brain is suspended (held back until user confirms mouse is still), Drive-mode takeover, `build-msi.ps1` (M13).
+
 ## Optional phase (gated — NOT started)
 - **Gate:** Do **not** start until all 10 scenarios in `WINDOWSFALL_ACCEPTANCE.md` are marked **PASS** **and** the user explicitly says `"start optional phase"`.
 - **Scope (WindowsFall-only extra, not macOS parity):**
@@ -123,7 +158,7 @@
   - Do not change `protocol/`. Do not build camera, hand-gesture, head-marking, or game-playing features; write a short RFC in `docs/` covering camera frames, consent, privacy, and model cost, then stop.
 
 ## Next step
-Wait for user `"next"` to start **Milestone 3 (Brain process manager + tray icon)**:
-- Brain manager: bundled/venv Python, loopback probe, Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, capped exponential backoff with jitter, crash-loop limit 5, redacted rotated `brain.log`, passes only `KNOWN_KEY_NAMES` from `CredentialStore` via `child_environment`.
-- Tray icon: single instance, states (`idle`, `listening`, `thinking`, `acting`, `paused`), tooltip, `Stop`, `Quit`. Begin 5-minute idle CPU/memory/handle/thread measurement here.
-- Also resolve GitHub `GH007` private-email push block when user chooses how to handle commit author email.
+Wait for user `"next"` to start **Milestone 4 (Push-to-talk hotkey + single-Esc / `PointerTolerance`)**:
+- Hold-to-talk press + release inside `WH_KEYBOARD_LL` (since `RegisterHotKey` emits no key-up), configurable (default `Ctrl+Space`), IME and `HKCU\Keyboard Layout\Toggle` conflict checks.
+- Single-Esc callback + `PointerTolerance` (`sensitive`/`standard`/`assistive`, 48 px minTravel) in `clients/core/src/safety.rs`.
+- Optional before M4: run live desktop Esc-twice test while brain is suspended once user keeps mouse still, and delete local `backup-before-reauthor` when satisfied.
