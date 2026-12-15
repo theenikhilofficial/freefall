@@ -5,7 +5,7 @@
 - **Last updated:** 2026-12-16
 - **Repo root:** `D:\wf` (fork `https://github.com/theenikhilofficial/freefall.git`, upstream `https://github.com/walidboulanouar/freefall.git`)
 - **Active branch:** `windowsfall` (branched from `main` at `7709dd5`)
-- **Current milestone:** **Step 2 PASSED + 4 critical audit fixes COMMITTED & VERIFIED** (still using original names `freefall-windows` / `freefall-fixture`) → ready for **Step 3, Milestone 1 (WindowsFall rename)**!
+- **Current milestone:** **M1 (WindowsFall rename) COMPLETE & VERIFIED** → ready for **M2 (Credential Manager + `settings.json`/config)** on user `"next"`.
 - **Toolchain verified on this PC (Windows 11 Home Single Language `10.0.26300`, x64):**
   - `git version 2.56.1.windows.2` (`C:\Program Files\Git\cmd\git.exe`)
   - `rustup 1.29.3`, `rustc 1.100.1`, `cargo 1.100.1`, `clippy 0.1.100`, `rustfmt 1.11.0-stable` (`stable-x86_64-pc-windows-msvc`; no `rust-toolchain` file in repo, satisfies `>= 1.85`)
@@ -57,9 +57,37 @@
 3. **`b99c056`** — `fix(windows): add deadline, cancellation, and UIA2 timeouts to tree walk` (`clients/windows/src/uia.rs`, `src/win/ax.rs`): `MAX_WALK_MS = 1_500`, `MAX_VALUE_READS = 150`, `check_walk()` fail-closed check before every window/child/value read, `IUIAutomation2` `TransactionTimeout = 1000 ms` + `ConnectionTimeout = 1000 ms`, `set_cancel()`/`cancel_handle()` clearing `store`/`last` on error. Regression tests: `uia::tests::walk_limit_stops_on_deadline_or_cancellation`, real-Windows `win::ax::tests::cancelled_walk_fails_closed_immediately`. Verified `fmt`, `clippy -D warnings`, 46/46 unit, real-Windows `private_background_session_types_and_presses_through_ui_automation` (`1.61s`).
 4. **`1be195e`** — `fix(core): bound session log, said, labels, and results rings` (`clients/core/src/session.rs`, `tests/session_fake.rs`): converted `log`, `said`, `labels`, `results` from unbounded `Vec` to bounded `VecDeque` rings (`MAX_LOG_ENTRIES = 256`, `MAX_SAID_ENTRIES = 64`, `MAX_LABEL_ENTRIES = 64`, `MAX_RESULTS = 512`, drop oldest). Regression test: `session_rings_are_bounded_and_drop_oldest`. Verified full workspace with `FREEFALL_PYTHON=D:\wf\.venv\Scripts\python.exe`: `fmt`, `clippy --workspace --all-targets -D warnings`, and `120/120` tests (`22` core unit + `6` `brain_e2e` + `16` `session_fake` + `3` `spec` + `26` linux unit + `46` windows unit + `1` `brain_platform`).
 
+## Milestone 1 — WindowsFall rename (COMPLETE & VERIFIED)
+- **Renamed product surfaces (shared contracts preserved):**
+  - Crate & binary: `freefall-windows` → `windowsfall` (`windowsfall.exe`, `CLIENT_NAME = "windowsfall/0.1"`), description crediting upstream Freefall (unofficial fork).
+  - Fixture binary: `freefall-fixture` → `windowsfall-fixture` (`WindowsFallFixture` / `WindowsFall Fixture`).
+  - Thread & text updates: `windowsfall-input-monitor`, `lib.rs` disclosure, `keys.rs` doc/error (line 5 upstream attribution kept), `winlist.rs` test, `tests/brain_platform.rs`, `tests/e2e_windows.rs` (kept `FREEFALL_WINDOWS_E2E`, `FREEFALL_PYTHON`, `FREEFALL_FAKE_SCRIPT_FILE`).
+  - Core compatibility: `clients/core/src/protocol.rs` `platform_of` maps **both** `"windowsfall"` and legacy `"freefall-windows"` → `Some("windows")`, rejecting `"windowsfall-evil"` and `"freefall-windows-evil"`; `tests/session_fake.rs` tests both send `platform: "windows"`; `tests/spec.rs`, `src/{lib,runner,session}.rs` docs updated.
+  - Packaging: `Freefall.wxs` → `WindowsFall.wxs` (fresh `UpgradeCode="36415D47-23DB-4980-9F9F-B4240D700DE3"`, fresh `PathEntry` `Guid="55B25F62-8AAF-4C70-BE81-6C5F1FA08502"`, `Name="WindowsFall"`, `Manufacturer="WindowsFall (unofficial, based on Freefall)"`, `WindowsFallPath`); `freefall-brain.cmd` → `windowsfall-brain.cmd` (kept `-m freefall.cli serve %*`); `build-msi.ps1` (`WindowsFall-$Version-x64.msi`, `--remap-path-prefix=$Root=windowsfall`).
+  - Docs/CI/Makefile: `clients/windows/README.md` (with upstream credit/disclaimer), `Makefile:107`, `clients/MONOREPO.md`, `.github/workflows/ci.yml:130`, `.github/workflows/release.yml:6,165,169`.
+  - `clients/Cargo.lock`: updated solely to rename `freefall-windows` → `windowsfall` (zero unrelated dependency bumps).
+  - Created `WINDOWSFALL_ACCEPTANCE.md` with all 10 scenarios honestly marked `NOT RUN` (partial prior evidence noted).
+- **Verified on real Windows 11:**
+  - Stray-reference scan clean (remaining hits strictly legacy `platform_of` tests, `clients/linux/`, and shared `FREEFALL_*` env vars).
+  - `cargo fmt --manifest-path clients/Cargo.toml --all -- --check`: PASS.
+  - `cargo clippy --locked --manifest-path clients/Cargo.toml --workspace --all-targets -- -D warnings`: PASS.
+  - `cargo test --locked --manifest-path clients/Cargo.toml` (`FREEFALL_PYTHON=D:\wf\.venv\Scripts\python.exe`): PASS (`22` core unit + `6` `brain_e2e` + `16` `session_fake` + `3` `spec` + `26` linux unit + `46` windows unit + `1` `brain_platform` = `120/120` tests; note `session_fake` + `windowsfall` re-verified after `cargo fmt`).
+  - `D:\wf\.venv\Scripts\python.exe -m pytest -p no:cacheprovider tests/test_protocol_spec.py`: PASS (`10/10` in `0.87s`).
+  - `cargo build --locked --release --manifest-path clients/Cargo.toml -p windowsfall`: PASS (`windowsfall.exe` = `1,014,784` bytes, `windowsfall-fixture.exe` = `126,464` bytes).
+  - `e2e_windows` (`FREEFALL_WINDOWS_E2E=1`, one test per process, against `windowsfall-fixture`): **4/4 PASS** (`full_screen_capture_sends_the_primary_display` `0.24s` `1920x1080`, `private_background_session_types_and_presses_through_ui_automation` `1.19s`, `drive_holds_are_tracked_released_and_kept_on_the_target` `0.16s`, `the_hooks_see_the_users_escape_twice_and_ignore_the_agents` `0.43s` — passed on quiet desktop after initial run caught active mouse `Interrupt` events).
+  - Live `windowsfall.exe --fake --text "show me a dry run"` against loopback `fake:demo` brain: PASS (`CLIENT_EXIT=0`, `ELAPSED_MS=130`, `5/5 ok=true`).
+- **Measured process snapshot (M1 headless one-shot CLI — no daemon/tray yet):**
+  - During `windowsfall.exe --fake --text "show me a dry run"` at `t=2ms`: `PrivateBytes=1,486,848` (~1.42 MB), `WorkingSet=7,708,672` (~7.35 MB), `Handles=115`, `Threads=5`, `CpuSec=0.0156`, exited cleanly in `130 ms`.
+  - Persistent 5-minute idle CPU/handle/thread measurement does **not** apply yet because M1 is a one-shot CLI with no background tray/daemon; persistent idle measurement begins in **M3**.
+  - Capture and microphone when idle: N/A in M1 (no persistent process; microphone capture doesn't exist until M5; capture stops when the CLI run exits).
+- **Not run / missing tools:**
+  - `cargo deny`: **`cargo-deny` is not installed** on this PC (`error: no such command: deny`).
+  - MSI build/install (`build-msi.ps1` / `WindowsFall.wxs`) not executed yet (scheduled for M13).
+  - Linux-target compile/e2e not run on Windows (only `freefall-linux` unit tests ran).
+  - Real cloud/Ollama model run, secondary monitor (`\\.\DISPLAY5`), elevated/UAC foreground Esc-twice, non-US keyboard layout `VkKeyScanExW`, Drive mode via `runner.rs`, and Step 4 soak/failure-injection remain unverified.
+
 ## Next step
-Wait for user approval to start **Step 3, Milestone 1 (rename Windows product to WindowsFall)** in `D:\wf`:
-- Crate/binary `windowsfall` (`windowsfall.exe`), fixture `windowsfall-fixture`.
-- `platform_of` accepting **both** `"windowsfall"` and legacy `"freefall-windows"` → `Some("windows")`, with tests for both.
-- `WindowsFall.wxs` with a fresh `UpgradeCode` GUID and `PathEntry` GUID; `build-msi.ps1` producing `WindowsFall-<version>-x64.msi`; rename `freefall-brain.cmd` → `windowsfall-brain.cmd`.
-- Update `Makefile`, `MONOREPO.md`, `clients/windows/README.md`, `.github/workflows/{ci,release}.yml`, refresh `clients/Cargo.lock` via `cargo`, verify `--locked`, `fmt`, `clippy`, `workspace tests` with `FREEFALL_PYTHON`, and commit.
+Wait for user `"next"` to start **Milestone 2 (Credential Manager + `settings.json`/config)**:
+- Windows Credential Manager store (`WindowsFall/<ENV_NAME>` via `CredWriteW`/`CredReadW`/`CredDeleteW`/`CredEnumerateW`, never storing keys in files/logs/env dumps).
+- OS-neutral settings schema, atomic write, and validation in `clients/core` with unit tests; `%LOCALAPPDATA%\WindowsFall\settings.json` with restrictive per-user NTFS DACL on Windows.
+- Consider installing `cargo-deny` (ask user first) so `cargo deny` runs before future commits.
