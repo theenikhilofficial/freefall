@@ -13,23 +13,27 @@
 //! none of those patterns). One action is chosen in `uia::plan_act`; never a
 //! password field.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
 use freefall_client_core::backend::{Accessibility, AxAction};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId,
-    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId,
-    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
-    UIA_ValuePatternId,
+    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PROPERTY_ID,
+    UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
-use windows::core::BSTR;
+use windows::core::{BSTR, Interface};
 
 use super::probe;
-use crate::uia::{self, Patterns, UiaAct, UiaElement, property};
+use crate::uia::{self, Patterns, UiaAct, UiaElement, WalkLimit, property};
 use crate::winlist;
 
 // The pure module's ids are the SDK's: checked when this compiles for Windows.
@@ -47,14 +51,27 @@ const _: () = {
 /// Bounds of one read, so a huge app cannot stall the session.
 const MAX_NODES: usize = 3000;
 const MAX_DEPTH: usize = 40;
+/// UIA COM RPC timeouts so a hung target process cannot block indefinitely.
+const UIA_TRANSACTION_TIMEOUT_MS: u32 = 1_000;
+const UIA_CONNECTION_TIMEOUT_MS: u32 = 1_000;
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("uia: {what}: {e}")
 }
 
+fn check_limit(cancel: &AtomicBool, started: Instant) -> Result<(), String> {
+    let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    match uia::check_walk(elapsed_ms, uia::MAX_WALK_MS, cancel.load(Ordering::Acquire)) {
+        Ok(()) => Ok(()),
+        Err(WalkLimit::Cancelled) => Err("uia: walk cancelled".into()),
+        Err(WalkLimit::TimedOut) => Err("uia: walk exceeded time limit".into()),
+    }
+}
+
 pub struct WinAx {
     uia: IUIAutomation,
     cache: IUIAutomationCacheRequest,
+    cancel: Arc<AtomicBool>,
     /// Live elements of the last read, indexed by `UiaElement::handle`.
     store: Vec<IUIAutomationElement>,
     last: Vec<UiaElement>,
@@ -66,6 +83,11 @@ impl WinAx {
         unsafe {
             let uia: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(err("CUIAutomation"))?;
+            // Bound cross-process UIA calls so a hung app cannot wedge this thread.
+            if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
+                let _ = uia2.SetTransactionTimeout(UIA_TRANSACTION_TIMEOUT_MS);
+                let _ = uia2.SetConnectionTimeout(UIA_CONNECTION_TIMEOUT_MS);
+            }
             let cache = uia.CreateCacheRequest().map_err(err("cache request"))?;
             for id in property::CACHED {
                 cache.AddProperty(UIA_PROPERTY_ID(id)).map_err(err("cache property"))?;
@@ -77,14 +99,33 @@ impl WinAx {
             Ok(WinAx {
                 uia,
                 cache,
+                cancel: Arc::new(AtomicBool::new(false)),
                 store: Vec::new(),
                 last: Vec::new(),
             })
         }
     }
 
+    /// Replace the cancellation flag checked throughout every tree walk.
+    pub fn set_cancel(&mut self, cancel: Arc<AtomicBool>) {
+        self.cancel = cancel;
+    }
+
+    /// Handle another thread (for example the stop hook) can set to cancel a walk.
+    pub fn cancel_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
     /// One cached element to the pure struct; its value read only when allowed.
-    fn read(&mut self, e: &IUIAutomationElement, under_password: bool, depth: usize) -> Result<UiaElement, String> {
+    fn read(
+        &mut self,
+        e: &IUIAutomationElement,
+        under_password: bool,
+        depth: usize,
+        started: Instant,
+        value_reads: &mut usize,
+    ) -> Result<UiaElement, String> {
+        check_limit(&self.cancel, started)?;
         // SAFETY: cached reads on an element from this thread's UIA client.
         unsafe {
             let control_type = e.CachedControlType().map(|c| c.0).unwrap_or(0); // unknown: "group", never listed as a control
@@ -109,11 +150,14 @@ impl WinAx {
                 ..Default::default()
             };
             self.store.push(e.clone());
-            if uia::reads_value(control_type, is_password, under_password)
-                && let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                && let Ok(v) = p.CurrentValue()
-            {
-                out.value = Some(uia::clip_value(&v.to_string()));
+            if *value_reads < uia::MAX_VALUE_READS && uia::reads_value(control_type, is_password, under_password) {
+                check_limit(&self.cancel, started)?;
+                *value_reads += 1;
+                if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    && let Ok(v) = p.CurrentValue()
+                {
+                    out.value = Some(uia::clip_value(&v.to_string()));
+                }
             }
             if depth < MAX_DEPTH
                 && self.store.len() < MAX_NODES
@@ -124,8 +168,9 @@ impl WinAx {
                     if self.store.len() >= MAX_NODES {
                         break;
                     }
+                    check_limit(&self.cancel, started)?;
                     if let Ok(c) = children.GetElement(i) {
-                        let child = self.read(&c, under_password || is_password, depth + 1)?;
+                        let child = self.read(&c, under_password || is_password, depth + 1, started, value_reads)?;
                         out.children.push(child);
                     }
                 }
@@ -174,12 +219,20 @@ impl Accessibility for WinAx {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
         self.last.clear();
+        let started = Instant::now();
+        let mut value_reads = 0usize;
+        check_limit(&self.cancel, started)?;
         if probe::start_time(target.pid) != Some(target.start_time) {
             return Err("uia: the target app exited".into());
         }
         // Only the target's own top-level windows: no other process is read.
         let windows = probe::windows();
         for (hwnd, _) in winlist::paint_order(&windows, target).into_iter().rev() {
+            if let Err(e) = check_limit(&self.cancel, started) {
+                self.store.clear();
+                self.last.clear();
+                return Err(e);
+            }
             // A Store app is read from its CoreWindow: the frame around it
             // belongs to the frame host, and to_ax drops other processes' nodes.
             let (pid, root) = probe::owner_of(probe::hwnd(hwnd));
@@ -191,7 +244,14 @@ impl Accessibility for WinAx {
                 Ok(r) => r,
                 Err(_) => continue, // closed between the list and the read
             };
-            let mut e = self.read(&root, false, 0)?;
+            let mut e = match self.read(&root, false, 0, started, &mut value_reads) {
+                Ok(e) => e,
+                Err(err) => {
+                    self.store.clear();
+                    self.last.clear();
+                    return Err(err);
+                }
+            };
             map_rects(&mut e, region, frame);
             self.last.push(e);
         }
@@ -252,5 +312,26 @@ impl Accessibility for WinAx {
         }
         .map_err(err("act"))?;
         Ok(act.via())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+    #[test]
+    fn cancelled_walk_fails_closed_immediately() {
+        // SAFETY: initialize MTA COM for this test thread (S_FALSE if already initialized).
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let mut ax = WinAx::new().expect("create WinAx");
+        ax.cancel_handle().store(true, Ordering::Release);
+        let me = TargetBinding {
+            pid: std::process::id(),
+            start_time: probe::start_time(std::process::id()).unwrap(),
+        };
+        let err = ax.tree(me, [0.0, 0.0, 100.0, 100.0], [100, 100]).unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(ax.store.is_empty() && ax.last.is_empty());
     }
 }

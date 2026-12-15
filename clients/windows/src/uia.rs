@@ -79,6 +79,31 @@ pub mod property {
 /// Longest field value put in an element table.
 pub const MAX_VALUE_CHARS: usize = 200;
 
+/// Wall-clock limit for one UI Automation tree walk (milliseconds).
+pub const MAX_WALK_MS: u64 = 1_500;
+
+/// Maximum live cross-process `ValuePattern.Value` reads per walk (matches `privacy::MAX_ELEMENTS`).
+pub const MAX_VALUE_READS: usize = 150;
+
+/// Why a UI Automation tree walk stopped early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalkLimit {
+    TimedOut,
+    Cancelled,
+}
+
+/// Fail-closed check run during a UI Automation walk before visiting each
+/// window, child node, or live cross-process value read.
+pub fn check_walk(elapsed_ms: u64, limit_ms: u64, cancelled: bool) -> Result<(), WalkLimit> {
+    if cancelled {
+        Err(WalkLimit::Cancelled)
+    } else if elapsed_ms >= limit_ms {
+        Err(WalkLimit::TimedOut)
+    } else {
+        Ok(())
+    }
+}
+
 /// Is the value of this element read for the table? Text fields and combo
 /// boxes only, never a password field, never anything under one.
 pub fn reads_value(control_type: i32, is_password: bool, under_password: bool) -> bool {
@@ -470,5 +495,23 @@ mod tests {
             !property::CACHED.contains(&30045),
             "the value is never in the cache request"
         );
+    }
+
+    #[test]
+    fn walk_limit_stops_on_deadline_or_cancellation() {
+        assert_eq!(check_walk(0, MAX_WALK_MS, false), Ok(()));
+        assert_eq!(check_walk(MAX_WALK_MS - 1, MAX_WALK_MS, false), Ok(()));
+        assert_eq!(check_walk(MAX_WALK_MS, MAX_WALK_MS, false), Err(WalkLimit::TimedOut));
+        assert_eq!(
+            check_walk(MAX_WALK_MS + 50, MAX_WALK_MS, false),
+            Err(WalkLimit::TimedOut)
+        );
+        assert_eq!(check_walk(0, MAX_WALK_MS, true), Err(WalkLimit::Cancelled));
+        assert_eq!(
+            check_walk(MAX_WALK_MS + 50, MAX_WALK_MS, true),
+            Err(WalkLimit::Cancelled),
+            "cancellation wins over timeout"
+        );
+        assert_eq!(MAX_VALUE_READS, freefall_client_core::privacy::MAX_ELEMENTS);
     }
 }
