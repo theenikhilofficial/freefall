@@ -13,7 +13,7 @@ tests/                     brain tests
 app/                       macOS client (Swift app, headless client, FixtureApp)
 clients/
   core/                    Rust: protocol, session, safety, privacy, fakes (Windows and Linux)
-  windows/                 Rust: Windows backends and the freefall-windows binary
+  windows/                 Rust: Windows backends and the windowsfall binary (WindowsFall)
   linux/                   Rust: Linux backends and the freefall-linux binary
   scripts/fake_brain.py    the real brain with the scripted fake model, for client tests
   Cargo.toml, Cargo.lock   Rust workspace, every dependency pinned
@@ -48,7 +48,7 @@ Try a client against a local brain with the fakes:
 
 ```
 make brain        # terminal 1: ws://127.0.0.1:8765/v1/session
-cargo run --manifest-path clients/Cargo.toml -p freefall-windows -- --fake --text "show me a dry run"
+cargo run --manifest-path clients/Cargo.toml -p windowsfall -- --fake --text "show me a dry run"
 ```
 
 ## Why Rust for Windows and Linux

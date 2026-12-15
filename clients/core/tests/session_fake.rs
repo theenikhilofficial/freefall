@@ -281,12 +281,28 @@ fn session_create_carries_the_platform() {
     let mut brain = Brain(brain_end);
     brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
     let mut c = Client::new(
-        ClientConfig::new("freefall-windows/0.1"),
+        ClientConfig::new("windowsfall/0.1"),
         client_end,
         fakes::backends(None).0,
     );
     c.start(Duration::from_secs(1)).unwrap();
     assert_eq!(brain.expect("session.create")["platform"], json!("windows"));
+    let (_, mut brain_legacy) = {
+        let (client_end, brain_end) = mem_pair();
+        let mut b = Brain(brain_end);
+        b.say(
+            "session.created",
+            json!({"session": "s_legacy", "brain": "freefall/0.2"}),
+        );
+        let mut c = Client::new(
+            ClientConfig::new("freefall-windows/0.1"),
+            client_end,
+            fakes::backends(None).0,
+        );
+        c.start(Duration::from_secs(1)).unwrap();
+        (c, b)
+    };
+    assert_eq!(brain_legacy.expect("session.create")["platform"], json!("windows"));
     let (_, mut brain2) = {
         let (client_end, brain_end) = mem_pair();
         let mut b = Brain(brain_end);

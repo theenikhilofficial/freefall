@@ -1,8 +1,8 @@
-//! Shared core of the Freefall Windows and Linux clients.
+//! Shared core of the WindowsFall (Windows) and Freefall (Linux) clients.
 //!
 //! Everything here is OS-neutral and runs on any machine: the wire protocol,
 //! the session, the command grammar and event planning, the safety and
-//! privacy rules, and fake OS backends. The `freefall-windows` and
+//! privacy rules, and fake OS backends. The `windowsfall` and
 //! `freefall-linux` crates add the real capture, accessibility and input
 //! backends behind the traits in [`backend`].
 

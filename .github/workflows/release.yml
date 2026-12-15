@@ -3,7 +3,7 @@
 # attestations. Never publishes: a maintainer reads the draft and publishes it.
 #   Freefall-macOS.dmg              scripts/build_dmg.sh, checked by scripts/check_dmg.sh
 #   Freefall-linux-x86_64.AppImage  clients/linux/packaging/build-appimage.sh
-#   Freefall-windows-x64.msi        clients/windows/packaging/build-msi.ps1 (needs the
+#   WindowsFall-windows-x64.msi     clients/windows/packaging/build-msi.ps1 (needs the
 #                                   FREEFALL_PY_URL and FREEFALL_PY_SHA256 repository variables)
 # The DMG is ad-hoc signed until the signing secrets exist in the `release`
 # environment (MACOS_CERT_P12 as base64, MACOS_CERT_PASSWORD, MACOS_SIGN_ID);
@@ -162,11 +162,11 @@ jobs:
           $version = $Matches[1]
           clients/windows/packaging/build-msi.ps1 -PythonUrl "$env:PY_URL" -PythonSha256 "$env:PY_SHA256" -Version $version
           New-Item -ItemType Directory -Force -Path out | Out-Null
-          Copy-Item "clients/windows/packaging/out/Freefall-$version-x64.msi" out/Freefall-windows-x64.msi
+          Copy-Item "clients/windows/packaging/out/WindowsFall-$version-x64.msi" out/WindowsFall-windows-x64.msi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: release-msi
-          path: out/Freefall-windows-x64.msi
+          path: out/WindowsFall-windows-x64.msi
           if-no-files-found: error
           retention-days: 7
 

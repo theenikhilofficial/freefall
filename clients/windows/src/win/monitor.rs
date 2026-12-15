@@ -147,7 +147,7 @@ impl Monitor {
         now();
         let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
         let join = std::thread::Builder::new()
-            .name("freefall-input-monitor".into())
+            .name("windowsfall-input-monitor".into())
             .spawn(move || {
                 // SAFETY: hooks are installed and removed on this thread, which
                 // runs the message loop they need.

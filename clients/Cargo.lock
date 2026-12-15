@@ -473,14 +473,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "freefall-windows"
-version = "0.1.0"
-dependencies = [
- "freefall-client-core",
- "windows",
-]
-
-[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1434,6 +1426,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
 dependencies = [
  "windows-link",
+]
+
+[[package]]
+name = "windowsfall"
+version = "0.1.0"
+dependencies = [
+ "freefall-client-core",
+ "windows",
 ]
 
 [[package]]
