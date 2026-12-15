@@ -10,8 +10,71 @@
 //! window messages that never pass through these hooks.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use freefall_client_core::safety::{UserEvent, UserEventKind};
+use freefall_client_core::safety::{EVENT_TAG, UserEvent, UserEventKind};
+
+/// Window for two Esc presses to stop everything (matches core `KillSwitch`).
+pub const ESCAPE_WINDOW_MS: u64 = 1_000;
+const NO_ESCAPE_MS: u64 = u64::MAX;
+
+/// Lock-free Esc-twice detector evaluated directly inside the low-level hook
+/// callback, so stopping never waits on the session thread or a full queue.
+pub struct AtomicKillSwitch {
+    last_escape_ms: AtomicU64,
+    stopped: AtomicBool,
+}
+
+impl Default for AtomicKillSwitch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AtomicKillSwitch {
+    pub const fn new() -> Self {
+        AtomicKillSwitch {
+            last_escape_ms: AtomicU64::new(NO_ESCAPE_MS),
+            stopped: AtomicBool::new(false),
+        }
+    }
+
+    /// Returns `true` when this event triggers a stop (second untagged Esc
+    /// within [`ESCAPE_WINDOW_MS`]). Agent-tagged events are always ignored.
+    pub fn observe(&self, e: &UserEvent) -> bool {
+        if e.tag == EVENT_TAG {
+            return false;
+        }
+        if !matches!(e.kind, UserEventKind::KeyDown { escape: true }) {
+            return false;
+        }
+        if !e.t.is_finite() || e.t < 0.0 {
+            return false;
+        }
+        let ms = (e.t * 1000.0).min((NO_ESCAPE_MS - 1) as f64) as u64;
+        let prev = self.last_escape_ms.swap(ms, Ordering::AcqRel);
+        if prev != NO_ESCAPE_MS && ms >= prev && ms - prev <= ESCAPE_WINDOW_MS {
+            self.stopped.store(true, Ordering::Release);
+            self.last_escape_ms.store(NO_ESCAPE_MS, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
+    /// Latch a stop unconditionally (for example when the hook loop fails).
+    pub fn trigger(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    pub fn reset(&self) {
+        self.last_escape_ms.store(NO_ESCAPE_MS, Ordering::Release);
+        self.stopped.store(false, Ordering::Release);
+    }
+}
 
 /// Maximum queued user-input events before oldest entries are dropped.
 pub const MAX_QUEUE_LEN: usize = 256;
@@ -207,5 +270,50 @@ mod tests {
         let times: Vec<f64> = drained.iter().map(|e| e.t).collect();
         assert_eq!(times, vec![6.0, 7.0, 8.0, 9.0]);
         assert!(EventQueue::default().is_empty());
+    }
+
+    #[test]
+    fn atomic_kill_switch_ignores_agent_esc_and_triggers_on_user_double_esc() {
+        let ks = AtomicKillSwitch::new();
+        let ours = |t| keyboard(WM_KEYDOWN, VK_ESCAPE, EXTRA_INFO, t).unwrap();
+        let user = |t| keyboard(WM_KEYDOWN, VK_ESCAPE, 0, t).unwrap();
+        assert!(!ks.observe(&ours(0.0)));
+        assert!(!ks.observe(&ours(0.1)));
+        assert!(!ks.is_stopped());
+
+        // t = 0.0 works (NO_ESCAPE_MS sentinel is u64::MAX).
+        assert!(!ks.observe(&user(0.0)));
+        assert!(!ks.is_stopped());
+        // Gap > 1.0 s does not trip, but arms the new timestamp.
+        assert!(!ks.observe(&user(1.5)));
+        assert!(!ks.is_stopped());
+        // Second press within 1.0 s trips immediately.
+        assert!(ks.observe(&user(2.2)));
+        assert!(ks.is_stopped());
+
+        ks.reset();
+        assert!(!ks.is_stopped());
+        ks.trigger();
+        assert!(ks.is_stopped());
+    }
+
+    #[test]
+    fn atomic_kill_switch_survives_event_queue_flood() {
+        let ks = AtomicKillSwitch::new();
+        let mut q = EventQueue::new(4);
+        let esc1 = keyboard(WM_KEYDOWN, VK_ESCAPE, 0, 1.0).unwrap();
+        let esc2 = keyboard(WM_KEYDOWN, VK_ESCAPE, 0, 1.3).unwrap();
+        let _ = ks.observe(&esc1);
+        q.push(esc1);
+        assert!(ks.observe(&esc2));
+        q.push(esc2);
+        // Flood the queue so both Esc events are evicted.
+        for i in 0..1000 {
+            let mv = mouse(WM_MOUSEMOVE, 0, 2.0 + i as f64 * 0.001).unwrap();
+            let _ = ks.observe(&mv);
+            q.push(mv);
+        }
+        assert_eq!(q.len(), 4);
+        assert!(ks.is_stopped(), "stop latch must survive queue overflow");
     }
 }

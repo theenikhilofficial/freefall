@@ -353,6 +353,8 @@ fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     esc(freefall_windows::keys::EXTRA_INFO);
     esc(freefall_windows::keys::EXTRA_INFO);
     std::thread::sleep(Duration::from_millis(200));
+    assert!(!monitor.is_stopped(), "agent Esc must not trip atomic kill switch");
+    assert!(!monitor.wait_for_stop(Duration::ZERO));
     let mut a = InputArbiter::new();
     let decisions: Vec<Decision> = monitor.drain().into_iter().map(|e| a.observe(e, true)).collect();
     assert!(!decisions.is_empty(), "the hooks saw nothing");
@@ -360,7 +362,11 @@ fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     // The same keys untagged (as if the user pressed them): Esc twice stops everything.
     esc(0);
     esc(0);
-    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        monitor.wait_for_stop(Duration::from_secs(1)),
+        "hook thread must signal the stop event on Esc twice"
+    );
+    assert!(monitor.is_stopped());
     let decisions: Vec<Decision> = monitor.drain().into_iter().map(|e| a.observe(e, true)).collect();
     assert!(decisions.contains(&Decision::KillAll), "{decisions:?}");
 }

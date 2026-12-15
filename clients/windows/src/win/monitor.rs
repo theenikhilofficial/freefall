@@ -9,18 +9,67 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::safety::UserEvent;
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use freefall_client_core::safety::{EVENT_TAG, UserEvent, UserEventKind};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
 };
 
-use crate::hooks::{self, EventQueue, Pumped};
+use crate::hooks::{self, AtomicKillSwitch, EventQueue, Pumped};
 
-static SINK: OnceLock<Mutex<Option<Arc<Mutex<EventQueue>>>>> = OnceLock::new();
+/// Manual-reset Win32 event signaled immediately inside the hook thread on
+/// Esc twice or hook failure, so blocked threads can wake without polling.
+pub struct StopEvent(HANDLE);
+
+// SAFETY: a Win32 event HANDLE is safe to signal, wait on, and share across threads.
+unsafe impl Send for StopEvent {}
+unsafe impl Sync for StopEvent {}
+
+impl StopEvent {
+    fn new() -> Result<Self, String> {
+        // SAFETY: anonymous manual-reset event, initially non-signaled.
+        let h = unsafe { CreateEventW(None, true, false, None) }.map_err(|e| format!("monitor: stop event: {e}"))?;
+        Ok(StopEvent(h))
+    }
+
+    pub fn signal(&self) {
+        // SAFETY: valid event handle owned by StopEvent.
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
+    }
+
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+        // SAFETY: valid event handle owned by StopEvent.
+        unsafe { WaitForSingleObject(self.0, ms) == WAIT_OBJECT_0 }
+    }
+
+    pub fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for StopEvent {
+    fn drop(&mut self) {
+        // SAFETY: valid handle owned exclusively by this StopEvent allocation.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+struct SinkState {
+    queue: Arc<Mutex<EventQueue>>,
+    stop_event: Arc<StopEvent>,
+}
+
+static SINK: OnceLock<Mutex<Option<SinkState>>> = OnceLock::new();
+/// Lock-free Esc-twice detector updated directly inside the hook callback.
+static STOP_KILL: AtomicKillSwitch = AtomicKillSwitch::new();
 /// Set when GetMessageW fails on the hook thread (the hooks are gone).
 static LOST: AtomicBool = AtomicBool::new(false);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
@@ -29,13 +78,29 @@ fn now() -> f64 {
     CLOCK.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
-fn forward(e: Option<UserEvent>) {
-    if let (Some(e), Some(sink)) = (e, SINK.get())
+fn signal_stop() {
+    if let Some(sink) = SINK.get()
         && let Ok(guard) = sink.lock()
-        && let Some(queue) = guard.as_ref()
-        && let Ok(mut q) = queue.lock()
+        && let Some(state) = guard.as_ref()
     {
-        q.push(e);
+        state.stop_event.signal();
+    }
+}
+
+fn forward(e: Option<UserEvent>) {
+    let Some(e) = e else { return };
+    // Lock-free stop check first: never waits on the session thread or queue.
+    let tripped = STOP_KILL.observe(&e);
+    if let Some(sink) = SINK.get()
+        && let Ok(guard) = sink.lock()
+        && let Some(state) = guard.as_ref()
+    {
+        if tripped {
+            state.stop_event.signal();
+        }
+        if let Ok(mut q) = state.queue.lock() {
+            q.push(e);
+        }
     }
 }
 
@@ -61,6 +126,8 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
 
 pub struct Monitor {
     queue: Arc<Mutex<EventQueue>>,
+    stop_event: Arc<StopEvent>,
+    stop_reported: AtomicBool,
     thread: u32,
     join: Option<JoinHandle<()>>,
 }
@@ -69,9 +136,14 @@ impl Monitor {
     /// Install both hooks. One monitor per process.
     pub fn start() -> Result<Monitor, String> {
         let queue = Arc::new(Mutex::new(EventQueue::default()));
-        let sink = SINK.get_or_init(|| Mutex::new(None));
-        *sink.lock().map_err(|_| "monitor: poisoned")? = Some(Arc::clone(&queue));
+        let stop_event = Arc::new(StopEvent::new()?);
+        STOP_KILL.reset();
         LOST.store(false, Ordering::SeqCst);
+        let sink = SINK.get_or_init(|| Mutex::new(None));
+        *sink.lock().map_err(|_| "monitor: poisoned")? = Some(SinkState {
+            queue: Arc::clone(&queue),
+            stop_event: Arc::clone(&stop_event),
+        });
         now();
         let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
         let join = std::thread::Builder::new()
@@ -107,7 +179,9 @@ impl Monitor {
                             Pumped::Quit => break,
                             Pumped::Failed => {
                                 // Never spin on -1: end the loop and stop the session.
+                                STOP_KILL.trigger();
                                 LOST.store(true, Ordering::SeqCst);
+                                signal_stop();
                                 break;
                             }
                         }
@@ -122,17 +196,44 @@ impl Monitor {
             .map_err(|_| "monitor: hook thread did not start")??;
         Ok(Monitor {
             queue,
+            stop_event,
+            stop_reported: AtomicBool::new(false),
             thread,
             join: Some(join),
         })
     }
 
-    /// Everything the user did since the last call. If the hook thread died,
-    /// Esc twice can no longer be seen: report it as pressed (fail-safe).
+    /// True immediately after the hook thread sees Esc twice or fails,
+    /// without waiting for `drain()` or the session thread.
+    pub fn is_stopped(&self) -> bool {
+        STOP_KILL.is_stopped()
+    }
+
+    /// Wait up to `timeout` for the hook thread to signal stop.
+    pub fn wait_for_stop(&self, timeout: Duration) -> bool {
+        self.stop_event.wait(timeout)
+    }
+
+    /// Shared handle signaled immediately on Esc twice or hook loss.
+    pub fn stop_event(&self) -> Arc<StopEvent> {
+        Arc::clone(&self.stop_event)
+    }
+
+    /// Everything the user did since the last call. If the hook thread died or
+    /// the queue evicted an earlier Esc-twice latch, report it as pressed
+    /// (fail-safe).
     pub fn drain(&self) -> Vec<UserEvent> {
         let mut events = self.queue.lock().map(|mut q| q.drain()).unwrap_or_default();
-        if LOST.swap(false, Ordering::SeqCst) {
+        let esc_count = events
+            .iter()
+            .filter(|e| e.tag != EVENT_TAG && matches!(e.kind, UserEventKind::KeyDown { escape: true }))
+            .count();
+        let lost = LOST.swap(false, Ordering::SeqCst);
+        if lost || (STOP_KILL.is_stopped() && esc_count < 2 && !self.stop_reported.swap(true, Ordering::SeqCst)) {
             events.extend(hooks::hooks_lost(now()));
+            self.stop_reported.store(true, Ordering::SeqCst);
+        } else if esc_count >= 2 && STOP_KILL.is_stopped() {
+            self.stop_reported.store(true, Ordering::SeqCst);
         }
         events
     }
