@@ -24,6 +24,7 @@ pub mod background;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
+pub mod keys_cli;
 pub mod uia;
 pub mod winlist;
 
@@ -54,6 +55,9 @@ pub fn disclosure(a: &Args) -> String {
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("keys") {
+        return run_keys_cli(&args[1..]);
+    }
     let a = match runner::parse_args(&args) {
         Ok(a) => a,
         Err(e) => {
@@ -70,6 +74,24 @@ pub fn main() -> i32 {
         real(&a, print)
     };
     runner::exit_code(result)
+}
+
+#[cfg(windows)]
+fn run_keys_cli(args: &[String]) -> i32 {
+    let store = win::secrets::CredentialStore;
+    keys_cli::run(
+        args,
+        &store,
+        &mut win::secrets::read_secret_stdin,
+        &mut |l| println!("{l}"),
+        &mut |l| eprintln!("{l}"),
+    )
+}
+
+#[cfg(not(windows))]
+fn run_keys_cli(_: &[String]) -> i32 {
+    eprintln!("Windows Credential Manager is available on Windows only");
+    2
 }
 
 #[cfg(windows)]
