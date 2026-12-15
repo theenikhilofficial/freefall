@@ -4,8 +4,9 @@
 //! stops everything; other user input while the agent works takes over.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use freefall_client_core::safety::UserEvent;
@@ -17,9 +18,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
 };
 
-use crate::hooks::{self, Pumped};
+use crate::hooks::{self, EventQueue, Pumped};
 
-static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
+static SINK: OnceLock<Mutex<Option<Arc<Mutex<EventQueue>>>>> = OnceLock::new();
 /// Set when GetMessageW fails on the hook thread (the hooks are gone).
 static LOST: AtomicBool = AtomicBool::new(false);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
@@ -31,9 +32,10 @@ fn now() -> f64 {
 fn forward(e: Option<UserEvent>) {
     if let (Some(e), Some(sink)) = (e, SINK.get())
         && let Ok(guard) = sink.lock()
-        && let Some(tx) = guard.as_ref()
+        && let Some(queue) = guard.as_ref()
+        && let Ok(mut q) = queue.lock()
     {
-        let _ = tx.send(e);
+        q.push(e);
     }
 }
 
@@ -58,19 +60,21 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
 }
 
 pub struct Monitor {
-    rx: Receiver<UserEvent>,
+    queue: Arc<Mutex<EventQueue>>,
     thread: u32,
+    join: Option<JoinHandle<()>>,
 }
 
 impl Monitor {
     /// Install both hooks. One monitor per process.
     pub fn start() -> Result<Monitor, String> {
-        let (tx, rx) = channel();
+        let queue = Arc::new(Mutex::new(EventQueue::default()));
         let sink = SINK.get_or_init(|| Mutex::new(None));
-        *sink.lock().map_err(|_| "monitor: poisoned")? = Some(tx);
+        *sink.lock().map_err(|_| "monitor: poisoned")? = Some(Arc::clone(&queue));
+        LOST.store(false, Ordering::SeqCst);
         now();
         let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
-        std::thread::Builder::new()
+        let join = std::thread::Builder::new()
             .name("freefall-input-monitor".into())
             .spawn(move || {
                 // SAFETY: hooks are installed and removed on this thread, which
@@ -116,13 +120,17 @@ impl Monitor {
         let thread = ready_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "monitor: hook thread did not start")??;
-        Ok(Monitor { rx, thread })
+        Ok(Monitor {
+            queue,
+            thread,
+            join: Some(join),
+        })
     }
 
     /// Everything the user did since the last call. If the hook thread died,
     /// Esc twice can no longer be seen: report it as pressed (fail-safe).
     pub fn drain(&self) -> Vec<UserEvent> {
-        let mut events: Vec<UserEvent> = self.rx.try_iter().collect();
+        let mut events = self.queue.lock().map(|mut q| q.drain()).unwrap_or_default();
         if LOST.swap(false, Ordering::SeqCst) {
             events.extend(hooks::hooks_lost(now()));
         }
@@ -140,6 +148,9 @@ impl Drop for Monitor {
         // SAFETY: ends the hook thread's message loop; it unhooks itself.
         unsafe {
             let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
         }
     }
 }

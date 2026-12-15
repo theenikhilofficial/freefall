@@ -9,7 +9,62 @@
 //! and counts as the user's, which is the safe side. Background mode posts
 //! window messages that never pass through these hooks.
 
+use std::collections::VecDeque;
+
 use freefall_client_core::safety::{UserEvent, UserEventKind};
+
+/// Maximum queued user-input events before oldest entries are dropped.
+pub const MAX_QUEUE_LEN: usize = 256;
+
+/// Bounded FIFO ring for hook events: drops the oldest entry when full so a
+/// stalled consumer can never grow memory without bound.
+#[derive(Debug, Clone)]
+pub struct EventQueue {
+    cap: usize,
+    buf: VecDeque<UserEvent>,
+    dropped: u64,
+}
+
+impl Default for EventQueue {
+    fn default() -> Self {
+        Self::new(MAX_QUEUE_LEN)
+    }
+}
+
+impl EventQueue {
+    pub fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        EventQueue {
+            cap,
+            buf: VecDeque::with_capacity(cap),
+            dropped: 0,
+        }
+    }
+
+    pub fn push(&mut self, e: UserEvent) {
+        if self.buf.len() == self.cap {
+            self.buf.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        self.buf.push_back(e);
+    }
+
+    pub fn drain(&mut self) -> Vec<UserEvent> {
+        self.buf.drain(..).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+}
 
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
@@ -137,5 +192,20 @@ mod tests {
         assert_eq!(mouse(WM_MOUSEHWHEEL, 0, 0.0).unwrap().kind, UserEventKind::Scroll);
         assert!(mouse(0x0999, 0, 0.0).is_none());
         assert!(keyboard(0x0999, VK_ESCAPE, 0, 0.0).is_none());
+    }
+
+    #[test]
+    fn event_queue_is_bounded_and_drops_oldest() {
+        let mut q = EventQueue::new(4);
+        for i in 0..10 {
+            q.push(mouse(WM_MOUSEMOVE, 0, i as f64).unwrap());
+        }
+        assert_eq!(q.len(), 4);
+        assert_eq!(q.dropped(), 6);
+        let drained = q.drain();
+        assert!(q.is_empty());
+        let times: Vec<f64> = drained.iter().map(|e| e.t).collect();
+        assert_eq!(times, vec![6.0, 7.0, 8.0, 9.0]);
+        assert!(EventQueue::default().is_empty());
     }
 }
