@@ -7,6 +7,7 @@ pub mod capture;
 pub mod input;
 pub mod jpeg;
 pub mod monitor;
+pub mod open;
 pub mod probe;
 pub mod secrets;
 pub mod storage;
@@ -62,5 +63,6 @@ pub fn backends_with_stop(
         ax: Box::new(ax::WinAx::new()?),
         input: Box::new(input),
         probe: Box::new(probe::WinProbe),
+        opener: Box::new(open::WinOpener),
     })
 }

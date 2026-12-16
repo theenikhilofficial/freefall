@@ -59,6 +59,7 @@ pub fn main() -> i32 {
     match args.first().map(String::as_str) {
         Some("keys") => return run_keys_cli(&args[1..]),
         Some("tray") | Some("--tray") => return run_tray_cli(&args[1..]),
+        Some("open") => return run_open_cli(&args[1..]),
         _ => {}
     }
     let a = match runner::parse_args(&args) {
@@ -308,6 +309,70 @@ fn run_tray_cli(args: &[String]) -> i32 {
 #[cfg(not(windows))]
 fn run_tray_cli(_: &[String]) -> i32 {
     eprintln!("WindowsFall tray mode is available on Windows only");
+    2
+}
+
+#[cfg(windows)]
+fn run_open_cli(args: &[String]) -> i32 {
+    use freefall_client_core::backend::Opener;
+    use freefall_client_core::open::OPEN_TIMEOUT;
+    use freefall_client_core::protocol::Mode;
+
+    let mut target: Option<String> = None;
+    let mut mode = Mode::DryRun;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing value for --mode");
+                    return 2;
+                };
+                mode = match v.as_str() {
+                    "dry-run" => Mode::DryRun,
+                    "background" => Mode::Background,
+                    "guide" => Mode::Guide,
+                    "drive" => Mode::Drive,
+                    other => {
+                        eprintln!("unknown mode: {other}");
+                        return 2;
+                    }
+                };
+                i += 2;
+            }
+            other if target.is_none() => {
+                target = Some(other.to_string());
+                i += 1;
+            }
+            other => {
+                eprintln!("unexpected argument: {other}");
+                return 2;
+            }
+        }
+    }
+    let Some(name) = target else {
+        eprintln!("usage: windowsfall open <name|url> [--mode dry-run|background|drive|guide]");
+        return 2;
+    };
+    let mut opener = win::open::WinOpener;
+    match opener.open(&name, mode, OPEN_TIMEOUT) {
+        Ok(out) => {
+            println!(
+                "ok via={} target={} hwnd={:?} pid={:?} focus_moved={:?}",
+                out.via, out.target, out.hwnd, out.pid, out.focus_moved
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn run_open_cli(_: &[String]) -> i32 {
+    eprintln!("WindowsFall open is available on Windows only");
     2
 }
 
