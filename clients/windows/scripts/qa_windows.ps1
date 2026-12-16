@@ -247,8 +247,8 @@ $openCases = @(
   @{ name = "Downloads";                  kind = "folder" },
   @{ name = "Paint";                      kind = "app" },
   @{ name = "Settings";                   kind = "url" },
-  @{ name = "PowerShell";                 kind = "not_allowed" },
-  @{ name = "Windows Terminal";           kind = "app" },
+  @{ name = "PowerShell";                 kind = "terminal" },
+  @{ name = "Windows Terminal";           kind = "terminal" },
   @{ name = "Task Manager";               kind = "elevated" },
   @{ name = "Microsoft Edge";             kind = "app" },
   @{ name = "Chrome";                     kind = "app" },
@@ -274,12 +274,16 @@ for ($i = 0; $i -lt $openCases.Count; $i++) {
     Start-Sleep -Milliseconds 150
   }
   $st = if (-not $LiveOpen) {
-    if ($kind -eq "missing" -or $kind -eq "not_allowed") {
+    if ($kind -eq "missing") {
       if ($r.ExitCode -ne 0 -and $out -match 'open_not_found:') { "PASS" } else { "FAIL" }
+    } elseif ($kind -eq "terminal") {
+      if ($r.ExitCode -ne 0 -and $out -match 'open_needs_confirm:') { "PASS" } else { "FAIL" }
     } elseif ($r.ExitCode -eq 0 -and $out -match 'via=dry-run') { "PASS" } else { "FAIL" }
   } elseif ($kind -eq "elevated") {
     "BLOCKED"
-  } elseif ($kind -eq "missing" -or $kind -eq "not_allowed") {
+  } elseif ($kind -eq "terminal") {
+    if ($r.ExitCode -ne 0 -and $out -match 'open_needs_confirm:') { "PASS" } else { "FAIL" }
+  } elseif ($kind -eq "missing") {
     if ($r.ExitCode -ne 0 -and $out -match 'open_not_found:|open_refused:') { "PASS" } else { "FAIL" }
   } else {
     if ($r.ExitCode -eq 0 -and $out -match 'via=shellexec') { "PASS" } else { "FAIL" }
