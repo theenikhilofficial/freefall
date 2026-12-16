@@ -497,6 +497,9 @@ fn ptt_and_double_esc_work_while_brain_is_suspended() {
         brain_url: format!("ws://127.0.0.1:{port}/v1/session"),
         provider: "Demo".into(),
         model: String::new(),
+        stt: String::new(),
+        stt_language: String::new(),
+        models_dir: None,
         startup_timeout: Duration::from_secs(20),
         log_path: log_dir.join("brain.log"),
     };

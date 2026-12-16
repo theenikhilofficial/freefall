@@ -14,8 +14,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use freefall_client_core::brain::{
-    LogRotator, MAX_LOG_LINE_BYTES, PythonLaunch, RestartAction, RestartPolicy, STARTUP_TIMEOUT, brain_spec,
-    discover_python, explain_startup_failure, loopback_host_port, read_bounded_line,
+    LogRotator, MAX_LOG_LINE_BYTES, PythonLaunch, RestartAction, RestartPolicy, STARTUP_TIMEOUT, append_audio_args,
+    brain_spec, discover_python, explain_startup_failure, loopback_host_port, read_bounded_line,
 };
 use freefall_client_core::secrets::{KNOWN_KEY_NAMES, KeyStore, SecretValue, child_environment, zero_string};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -104,16 +104,23 @@ pub struct BrainConfig {
     pub brain_url: String,
     pub provider: String,
     pub model: String,
+    pub stt: String,
+    pub stt_language: String,
+    pub models_dir: Option<PathBuf>,
     pub startup_timeout: Duration,
     pub log_path: PathBuf,
 }
 
 impl BrainConfig {
     pub fn new(brain_url: String, provider: String, model: String) -> Result<Self, String> {
+        let models_dir = storage::data_dir().ok().map(|d| d.join("models"));
         Ok(BrainConfig {
             brain_url,
             provider,
             model,
+            stt: String::new(),
+            stt_language: String::new(),
+            models_dir,
             startup_timeout: STARTUP_TIMEOUT,
             log_path: default_log_path()?,
         })
@@ -213,7 +220,8 @@ impl BrainManager {
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("."));
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let launch = discover_python(&exe_dir, &cwd, &host, port, &spec, &|p| p.exists())?;
+        let mut launch = discover_python(&exe_dir, &cwd, &host, port, &spec, &|p| p.exists())?;
+        append_audio_args(&mut launch, &self.cfg.stt, &self.cfg.stt_language);
         self.spawn_and_wait(&launch, &host, port, store, stop_flag)
     }
 
@@ -234,7 +242,16 @@ impl BrainManager {
             }
         }
         let base_env: Vec<(String, String)> = std::env::vars().collect();
-        let child_env = child_environment(&base_env, &keys);
+        let mut child_env = child_environment(&base_env, &keys);
+        if let Some(ref dir) = self.cfg.models_dir {
+            child_env.push(("FREEFALL_MODELS_DIR".into(), dir.to_string_lossy().into_owned()));
+        }
+        if !self.cfg.stt_language.trim().is_empty() {
+            child_env.push((
+                "FREEFALL_SPEECH_LANGUAGE".into(),
+                self.cfg.stt_language.trim().to_string(),
+            ));
+        }
         drop(keys);
 
         let job = JobObject::kill_on_close()?;
@@ -528,6 +545,9 @@ mod tests {
             brain_url: format!("ws://127.0.0.1:{port}/v1/session"),
             provider: "Demo".into(),
             model: String::new(),
+            stt: String::new(),
+            stt_language: String::new(),
+            models_dir: None,
             startup_timeout: Duration::from_secs(5),
             log_path: log_path.clone(),
         };
@@ -557,6 +577,9 @@ mod tests {
             brain_url: format!("ws://127.0.0.1:{port}/v1/session"),
             provider: "Demo".into(),
             model: String::new(),
+            stt: String::new(),
+            stt_language: String::new(),
+            models_dir: None,
             startup_timeout: Duration::from_secs(20),
             log_path: log_path.clone(),
         };

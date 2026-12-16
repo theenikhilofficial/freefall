@@ -20,7 +20,9 @@
 //! The `win` module only calls the Windows APIs and is compiled on Windows
 //! (checked from a Mac with `make check-windows`).
 
+pub mod audio_cli;
 pub mod background;
+pub mod consent_cli;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
@@ -58,6 +60,8 @@ pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("keys") => return run_keys_cli(&args[1..]),
+        Some("consent") => return run_consent_cli(&args[1..]),
+        Some("audio") => return run_audio_cli(&args[1..]),
         Some("tray") | Some("--tray") => return run_tray_cli(&args[1..]),
         Some("open") => return run_open_cli(&args[1..]),
         _ => {}
@@ -95,6 +99,242 @@ fn run_keys_cli(args: &[String]) -> i32 {
 #[cfg(not(windows))]
 fn run_keys_cli(_: &[String]) -> i32 {
     eprintln!("Windows Credential Manager is available on Windows only");
+    2
+}
+
+#[cfg(windows)]
+fn run_consent_cli(args: &[String]) -> i32 {
+    let default_path = match win::storage::settings_path() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    consent_cli::run(args, &default_path, &mut |l| println!("{l}"), &mut |l| eprintln!("{l}"))
+}
+
+#[cfg(not(windows))]
+fn run_consent_cli(args: &[String]) -> i32 {
+    let default_path = std::env::temp_dir().join("windowsfall-settings.json");
+    consent_cli::run(args, &default_path, &mut |l| println!("{l}"), &mut |l| eprintln!("{l}"))
+}
+
+#[cfg(windows)]
+fn run_audio_cli(args: &[String]) -> i32 {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use freefall_client_core::audio::{AudioSource, WavSource};
+    use freefall_client_core::fakes;
+    use freefall_client_core::protocol::Mode;
+    use freefall_client_core::settings::Settings;
+    use freefall_client_core::transport::WsTransport;
+    use freefall_client_core::{Client, ClientConfig};
+
+    match args.first().map(String::as_str) {
+        Some("devices") => match win::audio::list_input_devices() {
+            Ok(devs) => {
+                if devs.is_empty() {
+                    println!("no active capture devices");
+                    return 1;
+                }
+                for d in devs {
+                    println!("{} {} ({})", if d.is_default { "*" } else { " " }, d.name, d.id);
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
+        Some("send-wav") => {
+            let mut wav_path: Option<PathBuf> = None;
+            let mut settings_path = match win::storage::settings_path() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
+            let mut brain_override: Option<String> = None;
+            let mut stt_override: Option<String> = None;
+            let mut mode = Mode::DryRun;
+            let mut px: Option<f64> = None;
+            let mut py: Option<f64> = None;
+            let mut timeout_s = 30u64;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--settings" => {
+                        let Some(v) = args.get(i + 1) else {
+                            eprintln!("missing value for --settings");
+                            return 2;
+                        };
+                        settings_path = PathBuf::from(v);
+                        i += 2;
+                    }
+                    "--brain" => {
+                        let Some(v) = args.get(i + 1) else {
+                            eprintln!("missing value for --brain");
+                            return 2;
+                        };
+                        brain_override = Some(v.clone());
+                        i += 2;
+                    }
+                    "--stt" => {
+                        let Some(v) = args.get(i + 1) else {
+                            eprintln!("missing value for --stt");
+                            return 2;
+                        };
+                        stt_override = Some(v.clone());
+                        i += 2;
+                    }
+                    "--mode" => {
+                        let Some(v) = args.get(i + 1) else {
+                            eprintln!("missing value for --mode");
+                            return 2;
+                        };
+                        mode = match v.as_str() {
+                            "dry-run" => Mode::DryRun,
+                            "guide" => Mode::Guide,
+                            other => {
+                                eprintln!("audio send-wav supports dry-run or guide only (got {other})");
+                                return 2;
+                            }
+                        };
+                        i += 2;
+                    }
+                    "--x" => {
+                        px = args.get(i + 1).and_then(|v| v.parse().ok());
+                        i += 2;
+                    }
+                    "--y" => {
+                        py = args.get(i + 1).and_then(|v| v.parse().ok());
+                        i += 2;
+                    }
+                    "--seconds" => {
+                        timeout_s = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(30);
+                        i += 2;
+                    }
+                    other if wav_path.is_none() => {
+                        wav_path = Some(PathBuf::from(other));
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("unexpected audio argument: {other}");
+                        return 2;
+                    }
+                }
+            }
+            let Some(path) = wav_path else {
+                eprintln!(
+                    "usage: windowsfall audio send-wav <file.wav> [--brain URL] [--stt SPEC] [--mode dry-run|guide] [--settings PATH] [--x N --y N] [--seconds N]"
+                );
+                return 2;
+            };
+            let mut settings = match Settings::load(&settings_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
+            if let Some(b) = brain_override {
+                settings.brain_url = b;
+            }
+            if let Some(s) = stt_override {
+                settings.stt = s;
+            }
+            if let Err(e) = settings.validate() {
+                eprintln!("{e}");
+                return 2;
+            }
+            if let Err(e) = freefall_client_core::audio::check_audio_consent(&settings) {
+                eprintln!("{e}");
+                return 1;
+            }
+            let mut wav = match WavSource::from_path(&path) {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
+            let t_conn = std::time::Instant::now();
+            let transport = match WsTransport::connect(&settings.brain_url, Duration::from_secs(5)) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("connect failed: {e}");
+                    return 1;
+                }
+            };
+            let mut cfg = ClientConfig::new(CLIENT_NAME);
+            cfg.mode = mode;
+            let mut client = Client::new(cfg, transport, fakes::backends(None).0);
+            let created = match client.start(Duration::from_secs(5)) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("session.create failed: {e}");
+                    return 1;
+                }
+            };
+            // Send one fake screen frame so instant commands (e.g. "scroll down") have a frame mapping.
+            if let Err(e) = client.capture_once() {
+                eprintln!("fake capture_once failed: {e}");
+                return 1;
+            }
+            let connect_ms = t_conn.elapsed().as_secs_f64() * 1_000.0;
+            let pointer = px.zip(py).map(|(x, y)| [x, y]);
+            let report = match audio_cli::stream_audio_turn(
+                &settings,
+                &mut wav,
+                &mut client,
+                pointer,
+                Duration::from_secs(timeout_s),
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
+            wav.stop();
+            println!(
+                "session={} connect_ms={connect_ms:.1} chunks={} bytes={} peak_dbfs={:.1} send_ms={:.1} end_to_end_ms={:.1}",
+                created.session,
+                report.chunks_sent,
+                report.bytes_sent,
+                report.peak_dbfs,
+                report.send_ms,
+                report.end_to_end_ms
+            );
+            for r in &client.results {
+                println!(
+                    "result cmd_id={} ok={} observed={:?} err={:?}",
+                    r.cmd_id, r.ok, r.observed, r.error
+                );
+            }
+            for s in &client.said {
+                println!("say: {s}");
+            }
+            for l in &client.log {
+                println!("log: {l}");
+            }
+            0
+        }
+        _ => {
+            eprintln!("usage: windowsfall audio <devices|send-wav ...>");
+            2
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn run_audio_cli(_: &[String]) -> i32 {
+    eprintln!("WindowsFall audio commands are available on Windows only");
     2
 }
 
@@ -153,13 +393,19 @@ fn run_tray_cli(args: &[String]) -> i32 {
         return 2;
     }
 
-    let brain_cfg = match win::brain::BrainConfig::new(settings.brain_url, settings.provider, settings.model) {
+    let mut brain_cfg = match win::brain::BrainConfig::new(
+        settings.brain_url.clone(),
+        settings.provider.clone(),
+        settings.model.clone(),
+    ) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{e}");
             return 1;
         }
     };
+    brain_cfg.stt = settings.stt.clone();
+    brain_cfg.stt_language = settings.voice_language.clone();
 
     let requested_ptt = match freefall_client_core::ptt::PttBinding::parse(&settings.ptt_shortcut) {
         Ok(b) => b,
@@ -265,12 +511,17 @@ fn run_tray_cli(args: &[String]) -> i32 {
     }
     let mut esc_stub = LogOnlyEscStub;
     let mut paused = false;
+    // Lazy microphone stream: None when idle (no audio thread, no mic DLLs loaded).
+    let mut active_mic: Option<win::audio::WasapiCapture> = None;
     loop {
         if quit_req.load(Ordering::SeqCst) {
             break;
         }
         if !paused && (stop_req.swap(false, Ordering::SeqCst) || monitor.is_stopped()) {
             paused = true;
+            if let Some(mut mic) = active_mic.take() {
+                freefall_client_core::audio::AudioSource::stop(&mut mic);
+            }
             if let Some(mut sup) = supervisor.take() {
                 sup.stop();
             }
@@ -278,16 +529,41 @@ fn run_tray_cli(args: &[String]) -> i32 {
             continue;
         }
         if monitor.take_single_esc_count() > 0 {
+            if let Some(mut mic) = active_mic.take() {
+                freefall_client_core::audio::AudioSource::stop(&mut mic);
+            }
             freefall_client_core::ptt::handle_single_esc(&mut esc_stub);
         }
         let ptt_flags = monitor.poll_ptt();
         if !paused && ptt_flags != 0 {
             if monitor.is_ptt_held() {
-                tray.set_state(TrayState::Listening, "push-to-talk");
+                if let Err(err) = freefall_client_core::audio::check_audio_consent(&settings) {
+                    eprintln!("ptt audio refused: {err}");
+                    tray.set_state(TrayState::Idle, "consent required: run windowsfall consent accept");
+                } else {
+                    let dev = (!settings.audio_device.is_empty()).then_some(settings.audio_device.as_str());
+                    match win::audio::WasapiCapture::start(dev) {
+                        Ok(cap) => {
+                            active_mic = Some(cap);
+                            tray.set_state(TrayState::Listening, "push-to-talk");
+                        }
+                        Err(err) => {
+                            eprintln!("ptt audio error: {err}");
+                            tray.set_state(TrayState::Idle, err.to_string());
+                        }
+                    }
+                }
             } else {
+                if let Some(mut mic) = active_mic.take() {
+                    freefall_client_core::audio::AudioSource::stop(&mut mic);
+                }
                 let d = idle_detail.lock().map(|g| g.clone()).unwrap_or_default();
                 tray.set_state(TrayState::Idle, d);
             }
+        }
+        // Drain bounded chunks while held so memory stays flat (WS audio stream wires into popover in M9).
+        if let Some(mic) = active_mic.as_mut() {
+            let _ = mic.drain_chunks();
         }
         if paused {
             let (lock, cv) = &*wake;
@@ -297,6 +573,9 @@ fn run_tray_cli(args: &[String]) -> i32 {
         } else {
             let _ = monitor.wait_for_wake(Duration::from_secs(1));
         }
+    }
+    if let Some(mut mic) = active_mic.take() {
+        freefall_client_core::audio::AudioSource::stop(&mut mic);
     }
     if let Some(mut sup) = supervisor.take() {
         sup.stop();
