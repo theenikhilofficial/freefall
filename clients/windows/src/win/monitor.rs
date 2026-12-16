@@ -36,6 +36,11 @@ unsafe impl Send for StopEvent {}
 unsafe impl Sync for StopEvent {}
 
 impl StopEvent {
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Result<Self, String> {
+        Self::new()
+    }
+
     fn new() -> Result<Self, String> {
         // SAFETY: anonymous manual-reset event, initially non-signaled.
         let h = unsafe { CreateEventW(None, true, false, None) }.map_err(|e| format!("monitor: stop event: {e}"))?;

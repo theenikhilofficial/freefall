@@ -6,6 +6,7 @@
 //! on the target's window in Private mode; what the agent holds is tracked
 //! and released (`keys::drive`, `Input::release_all`).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use freefall_client_core::backend::Input;
@@ -23,6 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
 };
 
+use super::monitor::StopEvent;
 use super::probe;
 use crate::background::{self, Msg};
 use crate::keys::{self, EXTRA_INFO, Record};
@@ -33,6 +35,28 @@ use crate::winlist;
 #[derive(Default)]
 pub struct WinInput {
     held: Held,
+    stop: Option<Arc<StopEvent>>,
+}
+
+impl WinInput {
+    pub fn with_stop_event(stop: Arc<StopEvent>) -> Self {
+        WinInput {
+            held: Held::default(),
+            stop: Some(stop),
+        }
+    }
+}
+
+/// Sleep up to `ms`, waking immediately if `stop` is signaled. Returns `false`
+/// when interrupted by `stop`.
+fn wait_cancellable(ms: u64, stop: Option<&StopEvent>) -> bool {
+    match stop {
+        Some(ev) => !ev.wait(Duration::from_millis(ms)),
+        None => {
+            std::thread::sleep(Duration::from_millis(ms));
+            true
+        }
+    }
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -81,7 +105,11 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
 }
 
-fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
+fn background(
+    events: &[PlannedEvent],
+    target: TargetBinding,
+    stop: Option<&StopEvent>,
+) -> Result<&'static str, String> {
     let msgs = background::messages(events)?;
     let mut focus: Option<HWND> = None;
     for m in msgs {
@@ -137,7 +165,11 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                 };
                 post(h, background::WM_CHAR, unit as usize, 1)?;
             }
-            Msg::Sleep { ms } => std::thread::sleep(Duration::from_millis(ms)),
+            Msg::Sleep { ms } => {
+                if !wait_cancellable(ms, stop) {
+                    return Err("input: cancelled during wait".into());
+                }
+            }
         }
     }
     Ok("pid-events")
@@ -243,13 +275,14 @@ impl WinInput {
             )?;
         }
         let (screen, layout) = screen_and_layout();
-        keys::drive(
+        let stop = self.stop.as_deref();
+        keys::drive_cancellable(
             events,
             screen,
             &layout_fn(layout),
             &mut self.held,
             &mut send,
-            &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
+            &mut |ms| wait_cancellable(ms, stop),
         )?;
         Ok("hid-events")
     }
@@ -267,7 +300,7 @@ impl Input for WinInput {
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
         match mode {
-            Mode::Background => background(events, target.ok_or("no_target_app")?),
+            Mode::Background => background(events, target.ok_or("no_target_app")?, self.stop.as_deref()),
             Mode::Drive => self.drive(events, target),
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }
@@ -290,5 +323,27 @@ impl Input for WinInput {
             return Err(format!("input: Windows blocked releasing {}", names.join(", ")));
         }
         Ok(names)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn wait_cancellable_wakes_immediately_on_stop_event() {
+        let stop = Arc::new(StopEvent::new_for_test().expect("stop event"));
+        let sig = Arc::clone(&stop);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            sig.signal();
+        });
+        let started = Instant::now();
+        let completed = wait_cancellable(5_000, Some(&stop));
+        let elapsed = started.elapsed();
+        t.join().unwrap();
+        assert!(!completed, "wait must report cancellation");
+        assert!(elapsed < Duration::from_secs(1), "wait took {elapsed:?}");
     }
 }

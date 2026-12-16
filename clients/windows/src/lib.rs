@@ -314,8 +314,8 @@ fn run_tray_cli(_: &[String]) -> i32 {
 fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
-    let backends = win::backends(target)?;
     let monitor = win::monitor::Monitor::start()?;
+    let backends = win::backends_with_stop(target, Some(monitor.stop_event()))?;
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),

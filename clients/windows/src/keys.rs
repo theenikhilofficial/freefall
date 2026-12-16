@@ -232,6 +232,23 @@ pub fn drive(
     send: &mut dyn FnMut(&[Record]) -> usize,
     sleep: &mut dyn FnMut(u64),
 ) -> Result<(), String> {
+    drive_cancellable(events, screen, layout, held, send, &mut |ms| {
+        sleep(ms);
+        true
+    })
+}
+
+/// Like [`drive`], except `sleep` returns `false` if interrupted (for example
+/// by Esc twice); when interrupted, every held key/button is released and no
+/// further events are sent.
+pub fn drive_cancellable(
+    events: &[PlannedEvent],
+    screen: VirtualScreen,
+    layout: &dyn Fn(char) -> Option<i16>,
+    held: &mut Held,
+    send: &mut dyn FnMut(&[Record]) -> usize,
+    sleep: &mut dyn FnMut(u64) -> bool,
+) -> Result<(), String> {
     let per_event: Vec<Vec<Record>> = events
         .iter()
         .map(|e| records_with(std::slice::from_ref(e), screen, layout))
@@ -239,7 +256,14 @@ pub fn drive(
     let mut i = 0;
     while i < events.len() {
         if let PlannedEvent::Sleep { ms } = events[i] {
-            sleep(ms);
+            if !sleep(ms) {
+                let release = release_records(held, screen, layout);
+                held.clear();
+                if !release.is_empty() {
+                    send(&release);
+                }
+                return Err("input: cancelled during wait; held keys released".into());
+            }
             i += 1;
             continue;
         }
@@ -760,5 +784,42 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn drive_cancellable_stops_on_interrupt_and_releases_held_keys() {
+        let screen = [0, 0, 1920, 1080];
+        let events = [
+            PlannedEvent::KeyDown { key: "shift".into() },
+            PlannedEvent::Sleep { ms: 5_000 },
+            PlannedEvent::Unicode { text: "never".into() },
+        ];
+        let mut held = Held::default();
+        let mut sent = Vec::new();
+        let err = drive_cancellable(
+            &events,
+            screen,
+            &|_| None,
+            &mut held,
+            &mut |batch| {
+                sent.extend_from_slice(batch);
+                batch.len()
+            },
+            &mut |_| false,
+        )
+        .unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(held.is_empty(), "held keys must be cleared on cancel");
+        // Shift down followed immediately by Shift up; "never" must not be sent.
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(matches!(sent[0], Record::Key { vk: 0xA0, flags: 0, .. }));
+        assert!(matches!(
+            sent[1],
+            Record::Key {
+                vk: 0xA0,
+                flags: KEYEVENTF_KEYUP,
+                ..
+            }
+        ));
     }
 }
