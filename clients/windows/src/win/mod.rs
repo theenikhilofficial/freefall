@@ -10,6 +10,7 @@ pub mod monitor;
 pub mod probe;
 pub mod secrets;
 pub mod storage;
+pub mod theme;
 pub mod tray;
 
 use freefall_client_core::backend::Backends;
