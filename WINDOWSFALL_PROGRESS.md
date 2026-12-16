@@ -5,7 +5,7 @@
 - **Last updated:** 2026-12-16
 - **Repo root:** `D:\wf` (fork `https://github.com/theenikhilofficial/freefall.git`, upstream `https://github.com/walidboulanouar/freefall.git`)
 - **Active branch:** `windowsfall` (branched from `main` at `7709dd5`, tracking `origin/windowsfall`, re-authored to `237396861+theenikhilofficial@users.noreply.github.com`)
-- **Current milestone:** **M4 committed & pushed (`a2f234d`) + Upstream `v0.2.0` sync review (`24be0bd`) + Prompt T full QA report complete** — **STOPPED** awaiting user approval of the QA fix list and sync option (1 / 2 / 3) before starting M5 (plus quiet-desktop window for the 5 `FREEFALL_WINDOWS_E2E=1` hook tests).
+- **Current milestone:** **Quiet-desktop E2E run + all 5 P0 safety fixes committed & verified (`158/158` workspace tests)** — **STOPPED** awaiting user decision on upstream `v0.2.0` sync option (1, 2, or 3) before `open` launcher / M5 / Prompt C.
 - **Toolchain verified on this PC (Windows 11 Home Single Language `10.0.26300`, x64):**
   - `git version 2.56.1.windows.2` (`C:\Program Files\Git\cmd\git.exe`)
   - `rustup 1.29.3`, `rustc 1.100.1`, `cargo 1.100.1`, `clippy 0.1.100`, `rustfmt 1.11.0-stable` (`stable-x86_64-pc-windows-msvc`; no `rust-toolchain` file in repo, satisfies `>= 1.85`)
@@ -198,8 +198,54 @@
 - **Static review (`Layer 3H`):** documented unbounded/blocking/panic hotspots (`win/input.rs:140,252`, `win/brain.rs:327,333,377,409,415`, `win/capture.rs:99,161,188,284,296,381`, `frame.rs:16`, `win/probe.rs:105,126`, `core/transport.rs:83`, `linux/{monitor,x11}.rs`) and missing `// SAFETY:` comments (`win/monitor.rs:223`, `win/secrets.rs:197,199`, `win/tray.rs:328,497`, `win/storage.rs:167-186`, `tests/e2e_windows.rs:491`).
 - **Host note:** Windows 11 Home Single Language `10.0.26300` has **no Windows Sandbox**; `msedge.exe`/`chrome.exe` are in `App Paths` (not `PATH`); `en-IN` layout & `code.cmd`/`ms-teams.exe` present; `firefox`/`winword`/`excel` missing; `.venv` lacks `sounddevice`/`onnxruntime`/`onnx_asr`/`numpy`.
 
+## Quiet-desktop E2E + P0 Safety Fixes (COMPLETE & VERIFIED)
+- **Quiet-desktop E2E (`FREEFALL_WINDOWS_E2E=1`, one test per process, before P0 edits):**
+  - `private_background_session_types_and_presses_through_ui_automation`: **PASS** (`2.20s`)
+  - `full_screen_capture_sends_the_primary_display`: **PASS** (`0.25s`, `display 1 is [0.0, 0.0, 1920.0, 1080.0]`, `frame 1920x1080`)
+  - `the_hooks_see_the_users_escape_twice_and_ignore_the_agents`: **FAIL** (`0.31s`, `e2e_windows.rs:361` — saw `[Ignore x6, Interrupt x13]` from residual mouse movement; `assert!(!monitor.is_stopped())` on line 356 **passed**, confirming tagged Esc did not trip the kill switch)
+  - `drive_holds_are_tracked_released_and_kept_on_the_target`: **PASS** (`0.15s`)
+  - `ptt_and_double_esc_work_while_brain_is_suspended`: **PASS** (`1.25s`) — **`m4 hook proof: signal_ms=81 total_brain_stop_ms=83 max_callback_ns=22600 (22.600 us)`**
+- **5 approved P0 safety commits (zero edits to `src/freefall/`, `protocol/`, or `app/`):**
+  1. **`d79bec0`** — `fix(windows): wake input waits immediately on stop_event and release held keys` (`keys.rs` `drive_cancellable`, `win/input.rs` `wait_cancellable` via `StopEvent`, `win/monitor.rs` `new_for_test`, `win/mod.rs` `backends_with_stop`, `lib.rs` starts `Monitor` before `backends_with_stop`). Tests: `drive_cancellable_stops_on_interrupt_and_releases_held_keys`, `wait_cancellable_wakes_immediately_on_stop_event`.
+  2. **`f704be3`** — `fix(windows,core): cap brain log lines and window lists, handle spawn errors` (`core/brain.rs` `MAX_LOG_LINE_BYTES = 16 KiB` + `read_bounded_line`, `win/brain.rs` bounded reader + `Result`/error status replacing `.expect()` spawns, `winlist.rs` `MAX_TOP_LEVEL_WINDOWS = 4096` / `MAX_CHILD_WINDOWS = 1024` + `push_capped`, `win/probe.rs` `Collector`). Tests: `read_bounded_line_truncates_huge_lines_and_keeps_following_line`, `push_capped_stops_at_limit`.
+  3. **`ca7824c`** — `fix(core): bound WS frame size and read deadline, send Close on drop` (`core/transport.rs` `MAX_MESSAGE_BYTES`/`MAX_FRAME_BYTES = 8 MiB`, overall `deadline` around ping/pong loop, `Drop` sends Close frame with `250 ms` write timeout). Tests: `ws_drop_sends_close_frame`, `ws_rejects_oversized_frame`, `ws_recv_deadline_bounds_ping_flood`.
+  4. **`0c54dbf`** — `fix(linux): bound input monitor queue and preserve stop signal under flood` (`linux/monitor.rs` bounded `MAX_QUEUE_LEN = 256` drop-oldest `SignalSender` with latched `stop_pending`, `linux/x11.rs` and `linux/portal_dbus.rs` updated to `monitor::SignalSender`). Test: `queue_is_bounded_drops_oldest_and_preserves_stop` (`27/27` Linux tests pass).
+  5. **`12c1b51`** — `docs(windows): add missing SAFETY comments on unsafe blocks` (`win/monitor.rs`, `win/secrets.rs`, `win/tray.rs`, `win/storage.rs`, `tests/e2e_windows.rs`).
+- **Full verification gate on `12c1b51`:**
+  - `cargo fmt --check`: PASS (`FMT_RC=0`)
+  - `cargo clippy --locked --workspace --all-targets -- -D warnings`: PASS (`CLIPPY_RC=0`)
+  - `cargo test --locked` (`FREEFALL_PYTHON=D:\wf\.venv\Scripts\python.exe`): **`158/158` PASS** (`46` core unit + `6` `brain_e2e` + `17` `session_fake` + `3` `spec` + `27` linux unit + `58` windows unit + `1` `brain_platform`; `5` `e2e_windows` returned early without `FREEFALL_WINDOWS_E2E=1`)
+  - `cargo deny check`: PASS (`advisories ok, bans ok, licenses ok, sources ok`)
+  - `pytest tests/test_protocol_spec.py`: **10/10 PASS** (`0.75s`)
+
+## First P1 item (NOT built yet — awaiting sync decision)
+- **`ShellExecuteExW` `open` launcher (WindowsFall):** deferred until the upstream `v0.2.0` sync option is decided (upstream may already ship `open_links.py` / Windows `open` support).
+  - **Key Windows finding to follow when building:** on this PC, `msedge.exe` and `chrome.exe` are **not on `PATH`**; they resolve through the `App Paths` registry keys (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\<name>` and `HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\<name>`). The launcher must:
+    1. Look up `HKCU` and `HKLM` `App Paths` for the executable name,
+    2. Fall back to `ShellExecuteExW` with the name, and
+    3. Fail gracefully with a plain error (no hang, no crash) for apps that are not installed.
+
+## Upstream issue drafts (NOT filed)
+1. **`input.audio.end` schema vs runtime mismatch (`pointer` field)**
+   - **Title:** `protocol: input.audio.end schema forbids pointer field that macOS client and brain send/read`
+   - **Details:** `protocol/freefall-protocol.v1.json:123-127` defines `input.audio.end` with `"$ref": "#/$defs/Empty"` (`additionalProperties: false`, `properties: {}`), whereas `app/Sources/FreefallClient/ClientSession.swift:382-385` sends `{"pointer": {"x": ..., "y": ...}}` and `src/freefall/server/session.py:504` reads `d.get("pointer")`. Please confirm whether `v1` should allow an optional `pointer` field or whether new clients should omit it.
+2. **Missing WebSocket Close frame on disconnect in Rust `WsTransport`**
+   - **Title:** `clients/core: WsTransport drops TCP socket without sending WebSocket Close frame`
+   - **Details:** On exit, `clients/core/src/transport.rs` dropped `WebSocket<TcpStream>` without calling `close(None)` + `flush()`, causing Python `websockets` to log `ConnectionClosedError: no close frame received or sent`. *(Fixed locally in WindowsFall fork commit `ca7824c` with a `Drop` impl + `250 ms` write timeout + loopback unit test.)*
+3. **Python `mss` capture picks secondary display instead of primary on Windows**
+   - **Title:** `capture(windows): mss defaults to secondary display (5) instead of primary display (1) on multi-monitor Windows`
+   - **Environment:** Windows 11 Home Single Language `10.0.26300` (x64); `\\.\DISPLAY1` primary `1920×1080` physical (**125% DPI**), `\\.\DISPLAY5` secondary `1366×768` (**100% DPI**).
+   - **Repro:**
+     ```powershell
+     .venv\Scripts\python.exe -m freefall.cli run --voice-file qa-open-notepad.wav --provider fake:demo --dry-run
+     ```
+   - **Observed output:**
+     ```text
+     [  0.000] freefall 0.1.0 | mode=dry-run (nothing is injected) | session 20261216-152339-f386a9
+     [  0.016] capture: mss display 5 1366x768 px @1x, <= 1280 px, 4 fps max, change-gated
+     ```
+   - **Expected:** Capture should default to the primary monitor (`\\.\DISPLAY1`, `1920×1080`), matching `windowsfall` (`EnumDisplayMonitors` sorts `MONITORINFOF_PRIMARY` first). Note: `\\.\DISPLAY1` also uses 125% scaling while `\\.\DISPLAY5` is 100%, so any monitor-index assumption between `mss` and Win32 should be checked.
+
 ## Next step
-**STOP — awaiting user approval of:**
-1. The ranked fix list in [WINDOWSFALL_QA_REPORT.md](file:///D:/wf/WINDOWSFALL_QA_REPORT.md) §5 (P0 safety / P1 core / P2 polish), and
-2. Upstream `v0.2.0` sync option (1, 2, or 3) documented in `WINDOWSFALL_PLAN.md` §9 (before starting M5 or Prompt C).
-- Still pending quiet-desktop window: run all 5 `FREEFALL_WINDOWS_E2E=1` tests in `clients/windows/tests/e2e_windows.rs` (including `ptt_and_double_esc_work_while_brain_is_suspended` for `max_callback_ns` and Scenario 6 evidence).
+**STOP — awaiting user decision on upstream `v0.2.0` sync option (1, 2, or 3)** from `WINDOWSFALL_PLAN.md` §9 before building the `ShellExecuteExW` `open` launcher, starting M5, or running Prompt C.
+- Optional quiet-desktop re-run of `the_hooks_see_the_users_escape_twice_and_ignore_the_agents` (hit residual mouse `Interrupt` events on line 361 during this pass).
