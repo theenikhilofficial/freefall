@@ -14,6 +14,7 @@ pub mod secrets;
 pub mod storage;
 pub mod theme;
 pub mod tray;
+pub mod window;
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;

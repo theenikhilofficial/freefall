@@ -380,13 +380,155 @@ fn run_tray_cli(args: &[String]) -> i32 {
 }
 
 #[cfg(windows)]
+fn key_status_for_provider(provider: &str, store: &dyn freefall_client_core::secrets::KeyStore) -> String {
+    if !freefall_client_core::ui::provider_needs_key(provider) {
+        return "No API key needed".into();
+    }
+    let Some(env_name) = freefall_client_core::brain::provider_by_name(provider).key_env else {
+        return "No API key needed".into();
+    };
+    match store.get(env_name) {
+        Ok(Some(_)) => "Saved in Credential Manager".into(),
+        Ok(None) => "Not saved yet".into(),
+        Err(_) => "Credential Manager unavailable".into(),
+    }
+}
+
+#[cfg(windows)]
+fn start_supervisor_if_ready(
+    supervisor: &mut Option<win::brain::BrainSupervisor>,
+    settings: &freefall_client_core::settings::Settings,
+    tray: &std::sync::Arc<win::tray::TrayHandle>,
+    ui: &std::sync::Arc<win::window::MainWindow>,
+    idle_detail: &std::sync::Arc<std::sync::Mutex<String>>,
+) {
+    use freefall_client_core::brain::TrayState;
+    use freefall_client_core::secrets::KeyStore;
+    use freefall_client_core::ui::{StatusCardState, provider_needs_key};
+
+    if let Some(mut old) = supervisor.take() {
+        old.stop();
+    }
+    let store = win::secrets::CredentialStore;
+    if provider_needs_key(&settings.provider)
+        && freefall_client_core::brain::provider_by_name(&settings.provider)
+            .key_env
+            .is_some_and(|env_name| matches!(store.get(env_name), Ok(None) | Err(_)))
+    {
+        let msg = format!("waiting for {} API key", settings.provider);
+        if let Ok(mut g) = idle_detail.lock() {
+            *g = msg.clone();
+        }
+        tray.set_state(TrayState::Idle, msg.clone());
+        ui.post_update(win::window::UiUpdate::SetStatus {
+            status: StatusCardState {
+                heard: String::new(),
+                doing: "Waiting for setup".into(),
+                result: format!(
+                    "Paste your {} key above and click Save key (or switch Provider to Demo).",
+                    settings.provider
+                ),
+                warning: None,
+            },
+            tray_state: TrayState::Idle,
+            header_detail: msg,
+            running_task: false,
+        });
+        return;
+    }
+
+    let Ok(mut brain_cfg) = win::brain::BrainConfig::new(
+        settings.brain_url.clone(),
+        settings.provider.clone(),
+        settings.model.clone(),
+    ) else {
+        return;
+    };
+    brain_cfg.stt = settings.stt.clone();
+    brain_cfg.stt_language = settings.voice_language.clone();
+
+    let tray_status = std::sync::Arc::clone(tray);
+    let detail_status = std::sync::Arc::clone(idle_detail);
+    let ui_status = std::sync::Arc::clone(ui);
+    *supervisor = Some(win::brain::BrainSupervisor::start(
+        brain_cfg,
+        std::sync::Arc::new(win::secrets::CredentialStore),
+        move |status| match status {
+            win::brain::SupervisorStatus::Running { port, .. } => {
+                let d = format!("brain ready on :{port}");
+                if let Ok(mut g) = detail_status.lock() {
+                    *g = d.clone();
+                }
+                tray_status.set_state(TrayState::Idle, d.clone());
+                ui_status.post_update(win::window::UiUpdate::SetHeader {
+                    tray_state: TrayState::Idle,
+                    header_detail: d,
+                });
+            }
+            win::brain::SupervisorStatus::ExternalRunning(msg) => {
+                if let Ok(mut g) = detail_status.lock() {
+                    *g = msg.clone();
+                }
+                tray_status.set_state(TrayState::Idle, msg.clone());
+                ui_status.post_update(win::window::UiUpdate::SetHeader {
+                    tray_state: TrayState::Idle,
+                    header_detail: msg,
+                });
+            }
+            win::brain::SupervisorStatus::Error(msg) => {
+                let _ = win::brain::write_startup_error(&msg);
+                if let Ok(mut g) = detail_status.lock() {
+                    *g = msg.clone();
+                }
+                tray_status.set_state(TrayState::Paused, msg.clone());
+                ui_status.post_update(win::window::UiUpdate::SetHeader {
+                    tray_state: TrayState::Paused,
+                    header_detail: msg,
+                });
+            }
+        },
+    ));
+}
+
+#[cfg(windows)]
+fn summarize_task_lines(lines: &[String], outcome: Result<(), String>) -> String {
+    let redacted_lines: Vec<String> = lines
+        .iter()
+        .map(|l| freefall_client_core::secrets::redact(l, &[]))
+        .collect();
+    if let Err(err) = outcome {
+        return format!("Error: {}", freefall_client_core::secrets::redact(&err, &[]));
+    }
+    let said: Vec<&str> = redacted_lines.iter().filter_map(|l| l.strip_prefix("say: ")).collect();
+    if !said.is_empty() {
+        return said.join(" | ");
+    }
+    let actions: Vec<&str> = redacted_lines
+        .iter()
+        .filter(|l| l.contains(" ok="))
+        .map(String::as_str)
+        .collect();
+    if !actions.is_empty() {
+        return format!("Done ({} step(s)): {}", actions.len(), actions.join("; "));
+    }
+    if let Some(stopped) = redacted_lines.iter().find(|l| l.starts_with("stopped:")) {
+        return stopped.clone();
+    }
+    "Done.".into()
+}
+
+#[cfg(windows)]
 fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Condvar, Mutex};
-    use std::time::Duration;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
 
-    use freefall_client_core::brain::TrayState;
+    use freefall_client_core::audio::{consent_recipients, disclosure_summary};
+    use freefall_client_core::brain::{TrayState, loopback_host_port, provider_by_name};
+    use freefall_client_core::safety::{UserEvent, UserEventKind};
+    use freefall_client_core::secrets::{KeyStore, SecretValue, redact};
     use freefall_client_core::settings::Settings;
+    use freefall_client_core::ui::{StatusCardState, default_model_for_provider, validate_ui_run};
 
     let _single = match win::tray::SingleInstance::acquire() {
         Ok(s) => s,
@@ -406,7 +548,8 @@ fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
         gui_error(&e, show_popup);
         return 1;
     }
-    let mut settings = match Settings::load(&dir.join("settings.json")) {
+    let settings_path = dir.join("settings.json");
+    let mut settings = match Settings::load(&settings_path) {
         Ok(s) => s,
         Err(e) => {
             gui_error(&e, show_popup);
@@ -439,20 +582,6 @@ fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
         return 1;
     }
 
-    let mut brain_cfg = match win::brain::BrainConfig::new(
-        settings.brain_url.clone(),
-        settings.provider.clone(),
-        settings.model.clone(),
-    ) {
-        Ok(c) => c,
-        Err(e) => {
-            gui_error(&e, show_popup);
-            return 1;
-        }
-    };
-    brain_cfg.stt = settings.stt.clone();
-    brain_cfg.stt_language = settings.voice_language.clone();
-
     let requested_ptt = match freefall_client_core::ptt::PttBinding::parse(&settings.ptt_shortcut) {
         Ok(b) => b,
         Err(e) => {
@@ -468,7 +597,7 @@ fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
     eprintln!("ptt active: {}", effective_ptt.display());
 
     let monitor = match win::monitor::Monitor::start_with_ptt(effective_ptt) {
-        Ok(m) => m,
+        Ok(m) => Arc::new(m),
         Err(e) => {
             gui_error(&e, show_popup);
             return 1;
@@ -478,74 +607,95 @@ fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
     let wake_event = monitor.wake_event();
     let stop_req = Arc::new(AtomicBool::new(false));
     let quit_req = Arc::new(AtomicBool::new(false));
-    let wake = Arc::new((Mutex::new(false), Condvar::new()));
+    let open_req = Arc::new(AtomicBool::new(false));
+
+    let open_req1 = Arc::clone(&open_req);
+    let wake_ev0 = Arc::clone(&wake_event);
+    let on_open = move || {
+        open_req1.store(true, Ordering::SeqCst);
+        wake_ev0.signal();
+    };
 
     let stop_ev1 = Arc::clone(&stop_event);
     let wake_ev1 = Arc::clone(&wake_event);
     let stop_req1 = Arc::clone(&stop_req);
-    let wake1 = Arc::clone(&wake);
     let on_stop = move || {
         stop_req1.store(true, Ordering::SeqCst);
         stop_ev1.signal();
         wake_ev1.signal();
-        let (lock, cv) = &*wake1;
-        if let Ok(mut g) = lock.lock() {
-            *g = true;
-            cv.notify_all();
-        }
     };
 
     let stop_ev2 = Arc::clone(&stop_event);
     let wake_ev2 = Arc::clone(&wake_event);
     let quit_req2 = Arc::clone(&quit_req);
-    let wake2 = Arc::clone(&wake);
     let on_quit = move || {
         quit_req2.store(true, Ordering::SeqCst);
         stop_ev2.signal();
         wake_ev2.signal();
-        let (lock, cv) = &*wake2;
-        if let Ok(mut g) = lock.lock() {
-            *g = true;
-            cv.notify_all();
-        }
     };
 
-    let tray = match win::tray::TrayHandle::start(TrayState::Idle, "starting brain".into(), on_stop, on_quit) {
+    let tray = match win::tray::TrayHandle::start_with_open(
+        TrayState::Idle,
+        "starting brain".into(),
+        on_open,
+        on_stop,
+        on_quit,
+    ) {
         Ok(t) => Arc::new(t),
         Err(e) => {
             gui_error(&e, show_popup);
             return 1;
         }
     };
+
     let idle_detail = Arc::new(Mutex::new("starting brain".to_string()));
-    let tray_status = Arc::clone(&tray);
-    let detail_status = Arc::clone(&idle_detail);
-    let mut supervisor = Some(win::brain::BrainSupervisor::start(
-        brain_cfg,
-        Arc::new(win::secrets::CredentialStore),
-        move |status| match status {
-            win::brain::SupervisorStatus::Running { port, .. } => {
-                let d = format!("brain ready on :{port}");
-                if let Ok(mut g) = detail_status.lock() {
-                    *g = d.clone();
-                }
-                tray_status.set_state(TrayState::Idle, d);
-            }
-            win::brain::SupervisorStatus::ExternalRunning(msg) => {
-                if let Ok(mut g) = detail_status.lock() {
-                    *g = msg.clone();
-                }
-                tray_status.set_state(TrayState::Idle, msg);
-            }
-            win::brain::SupervisorStatus::Error(msg) => {
-                let _ = win::brain::write_startup_error(&msg);
-                if let Ok(mut g) = detail_status.lock() {
-                    *g = msg.clone();
-                }
-                tray_status.set_state(TrayState::Paused, msg);
-            }
+    let store = win::secrets::CredentialStore;
+    let initial_model = if settings.model.trim().is_empty() {
+        default_model_for_provider(&settings.provider).to_string()
+    } else {
+        settings.model.clone()
+    };
+    let initial_snapshot = win::window::UiSnapshot {
+        provider: settings.provider.clone(),
+        model: initial_model,
+        disclosure_accepted: settings.disclosure_accepted,
+        disclosure_summary: disclosure_summary(&settings.provider, &settings.stt),
+        key_status: key_status_for_provider(&settings.provider, &store),
+        apps: win::probe::list_selectable_apps(),
+        tray_state: TrayState::Idle,
+        header_detail: "starting brain".into(),
+        status: StatusCardState {
+            heard: String::new(),
+            doing: "Ready".into(),
+            result: if settings.disclosure_accepted {
+                "Type a command above and press Enter (Practice mode clicks nothing).".into()
+            } else {
+                "Step 1: Choose an AI provider (or Demo) and click Accept above.".into()
+            },
+            warning: None,
         },
-    ));
+        models_list: Vec::new(),
+        running_task: false,
+    };
+
+    let (cmd_tx, cmd_rx) = mpsc::channel::<win::window::UiCommand>();
+    let ui = match win::window::MainWindow::start(
+        initial_snapshot,
+        !settings.disclosure_accepted,
+        Some(Arc::clone(&wake_event)),
+        move |cmd| {
+            let _ = cmd_tx.send(cmd);
+        },
+    ) {
+        Ok(w) => Arc::new(w),
+        Err(e) => {
+            gui_error(&e, show_popup);
+            return 1;
+        }
+    };
+
+    let mut supervisor: Option<win::brain::BrainSupervisor> = None;
+    start_supervisor_if_ready(&mut supervisor, &settings, &tray, &ui, &idle_detail);
 
     struct LogOnlyEscStub;
     impl freefall_client_core::ptt::SingleEscHandler for LogOnlyEscStub {
@@ -560,12 +710,557 @@ fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
     let mut paused = false;
     // Lazy microphone stream: None when idle (no audio thread, no mic DLLs loaded).
     let mut active_mic: Option<win::audio::WasapiCapture> = None;
+    let aux_busy = Arc::new(AtomicBool::new(false));
+    let active_run_busy = Arc::new(AtomicBool::new(false));
+    let mut active_run_cancel: Option<Arc<AtomicBool>> = None;
+    let mut active_run_join: Option<std::thread::JoinHandle<()>> = None;
+
     loop {
+        if quit_req.load(Ordering::SeqCst) {
+            break;
+        }
+        if open_req.swap(false, Ordering::SeqCst) {
+            ui.show();
+        }
+        if !active_run_busy.load(Ordering::SeqCst)
+            && let Some(j) = active_run_join.take()
+        {
+            let _ = j.join();
+            active_run_cancel = None;
+        }
+
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                win::window::UiCommand::RefreshApps => {
+                    ui.post_update(win::window::UiUpdate::SetApps(win::probe::list_selectable_apps()));
+                }
+                win::window::UiCommand::RefreshModels { provider } => {
+                    if aux_busy.swap(true, Ordering::SeqCst) {
+                        continue;
+                    }
+                    let busy_flag = Arc::clone(&aux_busy);
+                    let ui_w = Arc::clone(&ui);
+                    let wake_w = Arc::clone(&wake_event);
+                    let _ = std::thread::Builder::new()
+                        .name("windowsfall-models".into())
+                        .spawn(move || {
+                            let is_local = provider_by_name(&provider).vendor == "ollama";
+                            let res = if is_local {
+                                win::brain::query_ollama_models()
+                            } else {
+                                win::brain::fetch_catalog_models(&provider, true)
+                            };
+                            match res {
+                                Ok(list) => {
+                                    let note = if is_local {
+                                        if list.is_empty() {
+                                            "Ollama is running with 0 models installed.".into()
+                                        } else {
+                                            format!(
+                                                "{} Ollama model(s) loaded (vision requires a vision model such as qwen2.5vl).",
+                                                list.len()
+                                            )
+                                        }
+                                    } else {
+                                        format!("Loaded {} model(s) for {provider}.", list.len())
+                                    };
+                                    ui_w.post_update(win::window::UiUpdate::SetModels {
+                                        models: list,
+                                        status_note: Some(note),
+                                    });
+                                }
+                                Err(err) => {
+                                    ui_w.post_update(win::window::UiUpdate::SetStatus {
+                                        status: StatusCardState {
+                                            heard: String::new(),
+                                            doing: "Model refresh".into(),
+                                            result: err,
+                                            warning: None,
+                                        },
+                                        tray_state: TrayState::Idle,
+                                        header_detail: "model refresh".into(),
+                                        running_task: false,
+                                    });
+                                }
+                            }
+                            busy_flag.store(false, Ordering::SeqCst);
+                            wake_w.signal();
+                        });
+                }
+                win::window::UiCommand::SelectProvider { provider, model }
+                | win::window::UiCommand::ApplyModel { provider, model } => {
+                    let prev_provider = settings.provider.clone();
+                    let prev_model = settings.model.clone();
+                    settings.provider = provider;
+                    settings.model = model;
+                    if let Err(e) = settings.validate() {
+                        settings.provider = prev_provider;
+                        settings.model = prev_model;
+                        ui.post_update(win::window::UiUpdate::SetStatus {
+                            status: StatusCardState {
+                                heard: String::new(),
+                                doing: "Validation".into(),
+                                result: e,
+                                warning: None,
+                            },
+                            tray_state: TrayState::Idle,
+                            header_detail: "invalid selection".into(),
+                            running_task: false,
+                        });
+                        continue;
+                    }
+                    let _ = settings.save_atomic(&settings_path);
+                    let ks = key_status_for_provider(&settings.provider, &store);
+                    ui.post_update(win::window::UiUpdate::SetKeyStatus(ks));
+                    ui.post_update(win::window::UiUpdate::SetConsent {
+                        accepted: settings.disclosure_accepted,
+                        summary: disclosure_summary(&settings.provider, &settings.stt),
+                        status_note: format!("Selected {} ({}).", settings.provider, settings.model),
+                    });
+                    paused = false;
+                    let _ = monitor.clear_stop();
+                    start_supervisor_if_ready(&mut supervisor, &settings, &tray, &ui, &idle_detail);
+                }
+                win::window::UiCommand::SaveKey { provider, mut key } => {
+                    let Some(env_name) = provider_by_name(&provider).key_env else {
+                        freefall_client_core::secrets::zero_string(&mut key);
+                        continue;
+                    };
+                    let save_res = SecretValue::new(&key).and_then(|sv| store.set(env_name, &sv));
+                    freefall_client_core::secrets::zero_string(&mut key);
+                    match save_res {
+                        Ok(()) => {
+                            settings.provider = provider;
+                            let _ = settings.save_atomic(&settings_path);
+                            ui.post_update(win::window::UiUpdate::SetKeyStatus(
+                                "Saved in Credential Manager".into(),
+                            ));
+                            ui.post_update(win::window::UiUpdate::SetStatus {
+                                status: StatusCardState {
+                                    heard: String::new(),
+                                    doing: "API key saved".into(),
+                                    result: format!("Saved {env_name} safely in Windows Credential Manager."),
+                                    warning: None,
+                                },
+                                tray_state: TrayState::Idle,
+                                header_detail: "starting brain".into(),
+                                running_task: false,
+                            });
+                            paused = false;
+                            let _ = monitor.clear_stop();
+                            start_supervisor_if_ready(&mut supervisor, &settings, &tray, &ui, &idle_detail);
+                        }
+                        Err(e) => {
+                            ui.post_update(win::window::UiUpdate::SetStatus {
+                                status: StatusCardState {
+                                    heard: String::new(),
+                                    doing: "Save key failed".into(),
+                                    result: redact(&e, &[]),
+                                    warning: None,
+                                },
+                                tray_state: TrayState::Idle,
+                                header_detail: "key error".into(),
+                                running_task: false,
+                            });
+                        }
+                    }
+                }
+                win::window::UiCommand::DeleteKey { provider } => {
+                    let Some(env_name) = provider_by_name(&provider).key_env else {
+                        continue;
+                    };
+                    match store.delete(env_name) {
+                        Ok(_deleted) => {
+                            ui.post_update(win::window::UiUpdate::SetKeyStatus("Not saved yet".into()));
+                            ui.post_update(win::window::UiUpdate::SetStatus {
+                                status: StatusCardState {
+                                    heard: String::new(),
+                                    doing: "API key deleted".into(),
+                                    result: format!("Removed {env_name} from Windows Credential Manager."),
+                                    warning: None,
+                                },
+                                tray_state: TrayState::Idle,
+                                header_detail: "key removed".into(),
+                                running_task: false,
+                            });
+                            start_supervisor_if_ready(&mut supervisor, &settings, &tray, &ui, &idle_detail);
+                        }
+                        Err(e) => {
+                            ui.post_update(win::window::UiUpdate::SetKeyStatus(format!(
+                                "Delete error: {}",
+                                redact(&e, &[])
+                            )));
+                        }
+                    }
+                }
+                win::window::UiCommand::TestKey {
+                    provider,
+                    model,
+                    mut unsaved_key,
+                } => {
+                    if aux_busy.swap(true, Ordering::SeqCst) {
+                        freefall_client_core::secrets::zero_string(&mut unsaved_key);
+                        continue;
+                    }
+                    ui.post_update(win::window::UiUpdate::SetStatus {
+                        status: StatusCardState {
+                            heard: String::new(),
+                            doing: format!("Testing {provider} key (one tiny request)..."),
+                            result: "Contacting provider...".into(),
+                            warning: None,
+                        },
+                        tray_state: TrayState::Thinking,
+                        header_detail: "testing key".into(),
+                        running_task: false,
+                    });
+                    let busy_flag = Arc::clone(&aux_busy);
+                    let ui_w = Arc::clone(&ui);
+                    let detail_w = Arc::clone(&idle_detail);
+                    let wake_w = Arc::clone(&wake_event);
+                    let _ = std::thread::Builder::new()
+                        .name("windowsfall-key-test".into())
+                        .spawn(move || {
+                            let test_store = win::secrets::CredentialStore;
+                            let opt_key = (!unsaved_key.is_empty()).then_some(unsaved_key.as_str());
+                            let outcome = win::brain::test_provider_key(&provider, &model, &test_store, opt_key);
+                            freefall_client_core::secrets::zero_string(&mut unsaved_key);
+                            let msg = outcome.display_text();
+                            let detail = detail_w.lock().map(|g| g.clone()).unwrap_or_default();
+                            ui_w.post_update(win::window::UiUpdate::SetStatus {
+                                status: StatusCardState {
+                                    heard: String::new(),
+                                    doing: "Key test finished".into(),
+                                    result: msg,
+                                    warning: None,
+                                },
+                                tray_state: TrayState::Idle,
+                                header_detail: detail,
+                                running_task: false,
+                            });
+                            busy_flag.store(false, Ordering::SeqCst);
+                            wake_w.signal();
+                        });
+                }
+                win::window::UiCommand::ShowGeminiHelp => {
+                    ui.post_update(win::window::UiUpdate::ShowInfoBox {
+                        title: "Get a free Gemini API key".into(),
+                        body: win::window::gemini_help_body().into(),
+                    });
+                }
+                win::window::UiCommand::AcceptConsent { provider, model } => {
+                    settings.provider = provider;
+                    settings.model = model;
+                    settings.disclosure_accepted = true;
+                    settings.disclosure_providers = consent_recipients(&settings.provider, &settings.stt);
+                    let _ = settings.save_atomic(&settings_path);
+                    ui.post_update(win::window::UiUpdate::SetConsent {
+                        accepted: true,
+                        summary: disclosure_summary(&settings.provider, &settings.stt),
+                        status_note: "Consent accepted. Type a command below and press Enter.".into(),
+                    });
+                    if supervisor.is_none() || paused {
+                        paused = false;
+                        let _ = monitor.clear_stop();
+                        start_supervisor_if_ready(&mut supervisor, &settings, &tray, &ui, &idle_detail);
+                    }
+                }
+                win::window::UiCommand::RevokeConsent => {
+                    settings.disclosure_accepted = false;
+                    settings.disclosure_providers.clear();
+                    let _ = settings.save_atomic(&settings_path);
+                    if let Some(cancel) = &active_run_cancel {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                    stop_event.signal();
+                    paused = true;
+                    if let Some(mut sup) = supervisor.take() {
+                        sup.stop();
+                    }
+                    tray.set_state(TrayState::Paused, "consent revoked");
+                    ui.post_update(win::window::UiUpdate::SetConsent {
+                        accepted: false,
+                        summary: disclosure_summary(&settings.provider, &settings.stt),
+                        status_note: "Consent revoked — commands are paused until you click Accept.".into(),
+                    });
+                }
+                win::window::UiCommand::RunText {
+                    provider,
+                    model,
+                    mode,
+                    target_binding,
+                    target_label,
+                    text,
+                } => {
+                    let config_changed = settings.provider != provider || settings.model != model;
+                    if config_changed {
+                        let prev_p = settings.provider.clone();
+                        let prev_m = settings.model.clone();
+                        settings.provider = provider;
+                        settings.model = model;
+                        if let Err(e) = settings.validate() {
+                            settings.provider = prev_p;
+                            settings.model = prev_m;
+                            ui.post_update(win::window::UiUpdate::SetStatus {
+                                status: StatusCardState {
+                                    heard: text,
+                                    doing: "Validation".into(),
+                                    result: e,
+                                    warning: None,
+                                },
+                                tray_state: TrayState::Idle,
+                                header_detail: "invalid model".into(),
+                                running_task: false,
+                            });
+                            continue;
+                        }
+                        let _ = settings.save_atomic(&settings_path);
+                    }
+                    let (valid_mode, valid_target, clean_text) =
+                        match validate_ui_run(&settings, mode, target_label.as_deref(), &text) {
+                            Ok(v) => v,
+                            Err(msg) => {
+                                ui.post_update(win::window::UiUpdate::SetStatus {
+                                    status: StatusCardState {
+                                        heard: text,
+                                        doing: "Cannot start".into(),
+                                        result: msg,
+                                        warning: None,
+                                    },
+                                    tray_state: TrayState::Idle,
+                                    header_detail: "check setup".into(),
+                                    running_task: false,
+                                });
+                                continue;
+                            }
+                        };
+                    if freefall_client_core::ui::provider_needs_key(&settings.provider)
+                        && provider_by_name(&settings.provider)
+                            .key_env
+                            .is_some_and(|env_name| matches!(store.get(env_name), Ok(None) | Err(_)))
+                    {
+                        ui.post_update(win::window::UiUpdate::SetStatus {
+                            status: StatusCardState {
+                                heard: clean_text,
+                                doing: "API key required".into(),
+                                result: format!(
+                                    "Save your {} API key first (or switch Provider to Demo).",
+                                    settings.provider
+                                ),
+                                warning: None,
+                            },
+                            tray_state: TrayState::Idle,
+                            header_detail: "waiting for API key".into(),
+                            running_task: false,
+                        });
+                        continue;
+                    }
+                    if active_run_busy.swap(true, Ordering::SeqCst) {
+                        ui.post_update(win::window::UiUpdate::SetStatus {
+                            status: StatusCardState {
+                                heard: clean_text,
+                                doing: "Busy".into(),
+                                result: "A command is already running — wait or click Stop first.".into(),
+                                warning: None,
+                            },
+                            tray_state: TrayState::Thinking,
+                            header_detail: "busy".into(),
+                            running_task: true,
+                        });
+                        continue;
+                    }
+                    if config_changed || supervisor.is_none() || paused || monitor.is_stopped() {
+                        paused = false;
+                        if !monitor.clear_stop() {
+                            active_run_busy.store(false, Ordering::SeqCst);
+                            ui.post_update(win::window::UiUpdate::SetStatus {
+                                status: StatusCardState {
+                                    heard: clean_text,
+                                    doing: "Hooks unavailable".into(),
+                                    result: "Global safety hooks lost; restart WindowsFall.".into(),
+                                    warning: None,
+                                },
+                                tray_state: TrayState::Paused,
+                                header_detail: "restart required".into(),
+                                running_task: false,
+                            });
+                            continue;
+                        }
+                        start_supervisor_if_ready(&mut supervisor, &settings, &tray, &ui, &idle_detail);
+                    }
+
+                    ui.post_update(win::window::UiUpdate::ClearCommandBox);
+                    let mode_label = if valid_mode == freefall_client_core::protocol::Mode::Background {
+                        format!("Background ({})", valid_target.as_deref().unwrap_or("target"))
+                    } else {
+                        "Practice mode (dry-run)".into()
+                    };
+                    ui.post_update(win::window::UiUpdate::SetStatus {
+                        status: StatusCardState {
+                            heard: clean_text.clone(),
+                            doing: format!("Running in {mode_label}..."),
+                            result: "Waiting for brain response...".into(),
+                            warning: None,
+                        },
+                        tray_state: TrayState::Thinking,
+                        header_detail: mode_label.clone(),
+                        running_task: true,
+                    });
+                    tray.set_state(TrayState::Thinking, clean_text.clone());
+
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    active_run_cancel = Some(Arc::clone(&cancel));
+                    let brain_url = settings.brain_url.clone();
+                    let monitor_w = Arc::clone(&monitor);
+                    let cancel_w = Arc::clone(&cancel);
+                    let quit_w = Arc::clone(&quit_req);
+                    let busy_w = Arc::clone(&active_run_busy);
+                    let tray_w = Arc::clone(&tray);
+                    let ui_w = Arc::clone(&ui);
+                    let detail_w = Arc::clone(&idle_detail);
+                    let wake_w = Arc::clone(&wake_event);
+
+                    let handle = std::thread::Builder::new()
+                        .name("windowsfall-ui-run".into())
+                        .spawn(move || {
+                            let summary = (|| -> (String, TrayState, String) {
+                                if let Err(e) = win::init() {
+                                    return (format!("Error: {e}"), TrayState::Idle, "error".into());
+                                }
+                                let (host, port) = match loopback_host_port(&brain_url) {
+                                    Ok(hp) => hp,
+                                    Err(e) => return (format!("Error: {e}"), TrayState::Idle, "invalid url".into()),
+                                };
+                                let deadline = Instant::now() + freefall_client_core::brain::STARTUP_TIMEOUT;
+                                while !win::brain::is_port_listening(&host, port) {
+                                    if cancel_w.load(Ordering::SeqCst)
+                                        || quit_w.load(Ordering::SeqCst)
+                                        || monitor_w.is_stopped()
+                                    {
+                                        return ("Stopped by user.".into(), TrayState::Paused, "stopped".into());
+                                    }
+                                    if Instant::now() >= deadline {
+                                        return (
+                                            format!("Brain did not answer on {host}:{port} in time (see brain.log)."),
+                                            TrayState::Idle,
+                                            "brain timeout".into(),
+                                        );
+                                    }
+                                    std::thread::sleep(Duration::from_millis(150));
+                                }
+
+                                let _ = monitor_w.drain();
+                                let backends =
+                                    match win::backends_with_stop(target_binding, Some(monitor_w.stop_event())) {
+                                        Ok(b) => b,
+                                        Err(e) => {
+                                            return (format!("Error: {e}"), TrayState::Idle, "backend error".into());
+                                        }
+                                    };
+                                let cancel_hooks = Arc::clone(&cancel_w);
+                                let mon_hooks = Arc::clone(&monitor_w);
+                                let hooks = freefall_client_core::runner::RunHooks {
+                                    target: target_binding.unwrap_or(freefall_client_core::runner::FAKE_TARGET),
+                                    user_events: Box::new(move || {
+                                        if cancel_hooks.load(Ordering::SeqCst) {
+                                            return vec![
+                                                UserEvent {
+                                                    kind: UserEventKind::KeyDown { escape: true },
+                                                    tag: 0,
+                                                    t: 0.0,
+                                                },
+                                                UserEvent {
+                                                    kind: UserEventKind::KeyDown { escape: true },
+                                                    tag: 0,
+                                                    t: 0.0,
+                                                },
+                                            ];
+                                        }
+                                        mon_hooks.drain()
+                                    }),
+                                };
+                                let args = freefall_client_core::runner::Args {
+                                    brain: brain_url,
+                                    private: valid_target,
+                                    mode: valid_mode,
+                                    text: Some(clean_text.clone()),
+                                    seconds: 60,
+                                    fake: false,
+                                };
+                                let mut lines = Vec::new();
+                                let outcome = freefall_client_core::runner::run_with_output(
+                                    CLIENT_NAME,
+                                    &args,
+                                    backends,
+                                    hooks,
+                                    |line| lines.push(line),
+                                );
+                                let msg = summarize_task_lines(&lines, outcome);
+                                if cancel_w.load(Ordering::SeqCst) || monitor_w.is_stopped() {
+                                    (msg, TrayState::Paused, "stopped".into())
+                                } else {
+                                    let d = detail_w.lock().map(|g| g.clone()).unwrap_or_else(|_| "ready".into());
+                                    (msg, TrayState::Idle, d)
+                                }
+                            })();
+
+                            tray_w.set_state(summary.1, summary.2.clone());
+                            ui_w.post_update(win::window::UiUpdate::SetStatus {
+                                status: StatusCardState {
+                                    heard: clean_text,
+                                    doing: "Finished".into(),
+                                    result: summary.0,
+                                    warning: None,
+                                },
+                                tray_state: summary.1,
+                                header_detail: summary.2,
+                                running_task: false,
+                            });
+                            busy_w.store(false, Ordering::SeqCst);
+                            wake_w.signal();
+                        });
+                    match handle {
+                        Ok(j) => active_run_join = Some(j),
+                        Err(e) => {
+                            active_run_busy.store(false, Ordering::SeqCst);
+                            ui.post_update(win::window::UiUpdate::SetStatus {
+                                status: StatusCardState {
+                                    heard: String::new(),
+                                    doing: "Worker error".into(),
+                                    result: format!("Could not start worker: {e}"),
+                                    warning: None,
+                                },
+                                tray_state: TrayState::Idle,
+                                header_detail: "error".into(),
+                                running_task: false,
+                            });
+                        }
+                    }
+                }
+                win::window::UiCommand::Stop => {
+                    if let Some(cancel) = &active_run_cancel {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                    stop_req.store(true, Ordering::SeqCst);
+                    stop_event.signal();
+                }
+                win::window::UiCommand::Quit => {
+                    if let Some(cancel) = &active_run_cancel {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                    quit_req.store(true, Ordering::SeqCst);
+                    stop_event.signal();
+                }
+            }
+        }
+
         if quit_req.load(Ordering::SeqCst) {
             break;
         }
         if !paused && (stop_req.swap(false, Ordering::SeqCst) || monitor.is_stopped()) {
             paused = true;
+            if let Some(cancel) = &active_run_cancel {
+                cancel.store(true, Ordering::SeqCst);
+            }
             if let Some(mut mic) = active_mic.take() {
                 freefall_client_core::audio::AudioSource::stop(&mut mic);
             }
@@ -573,6 +1268,17 @@ fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
                 sup.stop();
             }
             tray.set_state(TrayState::Paused, "stopped");
+            ui.post_update(win::window::UiUpdate::SetStatus {
+                status: StatusCardState {
+                    heard: String::new(),
+                    doing: "Stopped".into(),
+                    result: "Stopped by user (Esc twice or Stop). Run a command or save settings to resume.".into(),
+                    warning: None,
+                },
+                tray_state: TrayState::Paused,
+                header_detail: "stopped".into(),
+                running_task: false,
+            });
             continue;
         }
         if monitor.take_single_esc_count() > 0 {
@@ -586,7 +1292,7 @@ fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
             if monitor.is_ptt_held() {
                 if let Err(err) = freefall_client_core::audio::check_audio_consent(&settings) {
                     eprintln!("ptt audio refused: {err}");
-                    tray.set_state(TrayState::Idle, "consent required: run windowsfall consent accept");
+                    tray.set_state(TrayState::Idle, "consent required: accept in WindowsFall window");
                 } else {
                     let dev = (!settings.audio_device.is_empty()).then_some(settings.audio_device.as_str());
                     match win::audio::WasapiCapture::start(dev) {
@@ -608,25 +1314,24 @@ fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
                 tray.set_state(TrayState::Idle, d);
             }
         }
-        // Drain bounded chunks while held so memory stays flat (WS audio stream wires into popover in M9).
         if let Some(mic) = active_mic.as_mut() {
             let _ = mic.drain_chunks();
         }
-        if paused {
-            let (lock, cv) = &*wake;
-            if let Ok(g) = lock.lock() {
-                let _ = cv.wait_timeout(g, Duration::from_secs(1));
-            }
-        } else {
-            let _ = monitor.wait_for_wake(Duration::from_secs(1));
-        }
+        let _ = monitor.wait_for_wake(Duration::from_secs(1));
+    }
+    if let Some(cancel) = &active_run_cancel {
+        cancel.store(true, Ordering::SeqCst);
     }
     if let Some(mut mic) = active_mic.take() {
         freefall_client_core::audio::AudioSource::stop(&mut mic);
     }
+    if let Some(j) = active_run_join.take() {
+        let _ = j.join();
+    }
     if let Some(mut sup) = supervisor.take() {
         sup.stop();
     }
+    drop(ui);
     drop(tray);
     drop(monitor);
     0

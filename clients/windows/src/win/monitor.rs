@@ -16,7 +16,7 @@ use freefall_client_core::safety::{EVENT_TAG, UserEvent, UserEventKind};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
-use windows::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, SetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, ResetEvent, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayoutList, HKL};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG,
@@ -403,6 +403,21 @@ impl Monitor {
     /// Shared handle signaled immediately on Esc twice or hook loss.
     pub fn stop_event(&self) -> Arc<StopEvent> {
         Arc::clone(&self.stop_event)
+    }
+
+    /// Re-arm the kill switch only after an explicit user action (such as clicking
+    /// Run or applying config in the UI) when hooks are still healthy.
+    pub fn clear_stop(&self) -> bool {
+        if LOST.load(Ordering::SeqCst) {
+            return false;
+        }
+        STOP_KILL.reset();
+        self.stop_reported.store(false, Ordering::SeqCst);
+        // SAFETY: manual-reset Win32 event handle owned by StopEvent.
+        unsafe {
+            let _ = ResetEvent(self.stop_event.0);
+        }
+        true
     }
 
     /// Everything the user did since the last call. If the hook thread died or

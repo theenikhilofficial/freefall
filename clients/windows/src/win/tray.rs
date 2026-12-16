@@ -106,6 +106,11 @@ fn state_index(s: TrayState) -> usize {
 fn create_state_icon(state: TrayState) -> Result<HICON, String> {
     // SAFETY: GetSystemMetrics is a pure read of the taskbar small-icon metric.
     let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 32);
+    create_state_icon_sized(state, size)
+}
+
+pub(crate) fn create_state_icon_sized(state: TrayState, size: i32) -> Result<HICON, String> {
+    let size = size.clamp(16, 64);
     let (palette, _) = crate::win::theme::active_palette(ColorScheme::Light);
     let img = crate::tray_art::render_state_icon_rgba(CompanionState::from_tray(state), &palette, size as u32);
     let bgra = img.to_premultiplied_bgra();
