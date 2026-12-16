@@ -24,5 +24,6 @@ pub mod session;
 pub mod settings;
 pub mod theme;
 pub mod transport;
+pub mod ui;
 
 pub use session::{Client, ClientConfig};
