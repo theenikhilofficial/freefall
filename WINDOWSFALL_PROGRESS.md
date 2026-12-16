@@ -5,7 +5,7 @@
 - **Last updated:** 2026-12-16
 - **Repo root:** `D:\wf` (fork `https://github.com/theenikhilofficial/freefall.git`, upstream `https://github.com/walidboulanouar/freefall.git`)
 - **Active branch:** `windowsfall` (branched from `main` at `7709dd5`, tracking `origin/windowsfall`, re-authored to `237396861+theenikhilofficial@users.noreply.github.com`)
-- **Current milestone:** **PRIORITY CHANGE: EXE FIRST** — Telugu retry, 5-min idle+20-PTT test, M6, M7, M8 **paused & pending**. Building GUI-subsystem `windowsfall.exe` + `windowsfall-cli.exe` + portable bundle `dist\WindowsFall\` + zip.
+- **Current milestone:** **Item A COMPLETE (`45a0ca9`)** — GUI `windowsfall.exe`, console `windowsfall-cli.exe`, `THIRD-PARTY-NOTICES.txt`, whole-bundle leak scan clean (`10,401` files, `0` hits), `WindowsFall-portable-x64.zip` built (`106,410,996` B). **STOPPED — proposing Item B (M9-mini) layout before coding B.**
 - **Toolchain verified on this PC (Windows 11 Home Single Language `10.0.26300`, x64):**
   - `git version 2.56.1.windows.2` (`C:\Program Files\Git\cmd\git.exe`)
   - `rustup 1.29.3`, `rustc 1.100.1`, `cargo 1.100.1`, `clippy 0.1.100`, `rustfmt 1.11.0-stable` (`stable-x86_64-pc-windows-msvc`; no `rust-toolchain` file in repo, satisfies `>= 1.85`)
@@ -320,7 +320,21 @@
   - 5-minute idle + 20-PTT-cycle measurement.
   - M6 (spoken replies), M7 (companion overlay — sync review first), M8 (draw overlay).
 
-## Next step
-**STOP — awaiting user approval for `local-stt` + `whisper:small` download and `"go"` for real-mic/hook tests.** Do **not** start M6.
-- Remember sync checkpoints: re-run upstream sync review **before M7** and **before M13**.
-- What remains for M7–M10: companion cursor/flight/ripple/rings/shimmer overlay (`T1`, `T9`, `T10`), draw overlay + `draw.event` + `clamp_draw_color` (`T2`), popover/onboarding/settings/answer card/about (`T4`–`T6`, `T8`, `T11`), Drive mode consent + indigo confirmation pill (`T3`, plus terminal-open confirmation).
+## Item A — Portable GUI EXE, Clean Bundle & Distribution Plan (COMPLETE & VERIFIED)
+- **Commits:**
+  - `b0e6043` — split `windowsfall.exe` (PE subsystem `2` GUI, no console window, no-args = tray, `1,628,672` B, `username_leak=False`) + `windowsfall-cli.exe` (PE subsystem `3` console, `1,628,672` B), added `clients/windows/packaging/build-portable.ps1`, verified `C:\wftest\WindowsFall\` standalone run (`MainHWND=0`, bundled `C:\wftest\WindowsFall\brain\python\python.exe`, `SECOND_LAUNCH_EXIT=1`, CLI dry-run `5/5 ok=true`, `0` stray processes on stop).
+  - `55f9ef7` — startup error logging to `%LOCALAPPDATA%\WindowsFall\brain.log` + modal `MessageBoxW` in GUI mode (`C:\wftest-nobrain` `NOBRAIN_POPUP=True EXIT=1`, unit test `missing_python_logs_redacted_error_to_file`).
+  - `365811d` — generated `THIRD-PARTY-NOTICES.txt` (CPython + 47 bundled `.dist-info` packages) inside `dist\WindowsFall\` and zip.
+  - `1ffac83` — aligned `docs/WINDOWSFALL_DISTRIBUTION_PLAN.md` MSI filename (`WindowsFall-windows-x64.msi`) and marked `"not verified by me"` for SignPath unofficial fork & Microsoft India individual sign-up.
+  - `45a0ca9` — scanned whole `dist\WindowsFall\` bundle for `$env:USERNAME`, `$HOME`, `$env:USERPROFILE`, repo/cargo/base-python paths (`10,401 files scanned, 0 hits`), `DENY_RC=0`, `PROTO_RC=0` (`10 passed in 1.60s`), `dist\WindowsFall-portable-x64.zip` = `106,410,996` B, SHA-256 `F571CC35AAF5E27B375E52E141DEEFBFDEC85F18E0CD46F79830ECBE894B499F`. *(Note: in `task-1724`, `single_instance_rejects_second_holder_and_releases_on_drop` returned 1 fail strictly because user's live `windowsfall` PID `34776`/`47548` held `Local\WindowsFall.SingleInstance`; all other `65/66` `windowsfall` tests passed.)*
+- **Model catalog & local Ollama check (verified on this PC):**
+  - `app/` uses the 8-provider table in `BrainLaunch.swift` (`OpenRouter`, `OpenAI`, `Anthropic`, `Gemini`, `DeepSeek`, `Local`, `ChatGPT plan`, `Demo`), plus `freefall models --provider openrouter|vercel --vision --tools --json` (read-only public catalog, no key sent) + loopback Ollama check (`127.0.0.1:11434/api/tags`).
+  - **Ollama on this PC right now:** `ollama.exe` not found at `PATH` or `%LOCALAPPDATA%\Programs\Ollama\ollama.exe`, and `http://127.0.0.1:11434/api/tags` timed out (no Ollama server running). One `qwen3:4b` manifest exists on disk (text-only, not vision); **no vision Ollama model is installed or benchmarked on this PC**.
+
+## Next step (Proposed Item B — M9-mini Layout, Awaiting Approval)
+1. **Window & Trigger:** Single native Win32 Cobalt window (`#FFFFFF` / `#1D4ED8` light + High Contrast), opened from tray right-click `"Open WindowsFall"` and auto-opened on 1st run (`disclosure_accepted == false`); `[X]` hides to tray.
+2. **Model Picker (not hardcoded):** Provider dropdown matching brain + Refresh/Query (`freefall models --json` for OpenRouter/Vercel, loopback `127.0.0.1:11434/api/tags` for Ollama, Codex CLI check for ChatGPT plan, `"Demo (no key)"`).
+3. **API Key & Safe Instructions:** `ES_PASSWORD` `EDIT` + Save/Delete into CredMan (`WindowsFall/<NAME>`, brain child env only); `"Get a free Gemini key"` button pops plain-text AI Studio note noting free-tier limits/models change.
+4. **Consent & Mode:** `"What leaves your computer"` summary + Accept/Revoke toggle blocking brain frames/audio until accepted; Mode switch **`Dry-run (default)`** / `Background (optional)` (Drive disabled/refused).
+5. **Command Box & Live Status Card:** Single-line `EDIT` + **Send** (Enter runs worker session cleanly off-UI), **Live Status Card** showing *Heard / Doing / Result or Error*, plus **Stop** (Esc×2 equivalent) & **Quit** (stops brain + exits).
+- **Mandatory sync checkpoints preserved:** Re-run upstream `v0.2.0+` sync review **before Early M13** and **before M7**. Do **not** start M6 or B until approved.
