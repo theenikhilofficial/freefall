@@ -356,9 +356,27 @@ fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     assert!(!monitor.is_stopped(), "agent Esc must not trip atomic kill switch");
     assert!(!monitor.wait_for_stop(Duration::ZERO));
     let mut a = InputArbiter::new();
-    let decisions: Vec<Decision> = monitor.drain().into_iter().map(|e| a.observe(e, true)).collect();
-    assert!(!decisions.is_empty(), "the hooks saw nothing");
-    assert!(decisions.iter().all(|d| *d == Decision::Ignore), "{decisions:?}");
+    let (tagged, untagged): (Vec<_>, Vec<_>) = monitor
+        .drain()
+        .into_iter()
+        .partition(|e| e.tag == freefall_client_core::safety::EVENT_TAG);
+    let tagged_esc_downs = tagged
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.kind,
+                freefall_client_core::safety::UserEventKind::KeyDown { escape: true }
+            )
+        })
+        .count();
+    assert_eq!(tagged_esc_downs, 2, "expected 2 tagged agent Esc presses: {tagged:?}");
+    for e in tagged {
+        assert_eq!(a.observe(e, true), Decision::Ignore, "tagged event not ignored: {e:?}");
+    }
+    for e in untagged {
+        // Real hardware mouse motion may Interrupt under Standard tolerance, never KillAll.
+        assert_ne!(a.observe(e, true), Decision::KillAll, "unexpected KillAll on {e:?}");
+    }
     // The same keys untagged (as if the user pressed them): Esc twice stops everything.
     esc(0);
     esc(0);
