@@ -23,7 +23,7 @@
 
 | Step | What your friend does | Exists today? | What is missing |
 |---|---|---|---|
-| 1. Download | Downloads `WindowsFall-Setup-x64.msi` (or portable `.zip`) + `SHA256SUMS` from your fork's GitHub Releases page | **No** (build script exists, not yet run on a clean PC) | Public Windows-only draft release & tested MSI/ZIP |
+| 1. Download | Downloads `WindowsFall-windows-x64.msi` (or `WindowsFall-0.1.0-x64.msi` / `WindowsFall-portable-x64.zip`) + `SHA256SUMS` from your fork's GitHub Releases page | **Partial** (portable zip script & `build-msi.ps1` exist; MSI & public release not yet run) | Public Windows-only draft release & tested MSI |
 | 2. Install | Double-clicks the installer; Start-menu shortcut appears | **Partial** (`WindowsFall.wxs` exists, `perMachine` only) | Switch to `perUser` (no admin prompt), optional Desktop shortcut, WiX UI screens |
 | 3. First run | Clicks **WindowsFall** icon; round blue icon appears in taskbar tray (no black console window) | **Partial** (tray icon exists, but black console flashes & no default `tray` mode) | GUI-subsystem build + no-args launch = `tray` |
 | 4. Pick model / enter key | Picks **Demo** (free, no key), **Local Ollama** (free, on PC), or a cloud provider (`OpenAI`, `Gemini`, `Anthropic`, `OpenRouter`, `DeepSeek`) and pastes their own key into a hidden box | **CLI only** (`windowsfall keys set NAME`) | Simple Settings / first-run window (M9) |
@@ -101,14 +101,14 @@ The existing [.github/workflows/release.yml](file:///D:/wf/.github/workflows/rel
 | Option | Cost | Rules / Limits | What I could NOT verify |
 |---|---|---|---|
 | **Unsigned + SHA-256** (fine for close friends beta) | **$0** | SmartScreen popup appears until reputation builds | Whether a given release triggers any AV heuristic |
-| **SignPath Foundation** | **$0** (free for qualifying OSS) | OSI-approved license (MIT qualifies), no dual/commercial license, no proprietary code, active repo, **already has public releases**, clear docs; certificate lists **SignPath Foundation** as publisher; builds run via approved CI | Whether SignPath approves an *unofficial fork* rather than upstream, and current review wait time |
-| **Microsoft Artifact Signing** *(formerly Azure Trusted Signing)* | **$9.99/mo** Basic (5,000 signs/mo) or **$99.99/mo** Premium | Cloud HSM (no USB token), Entra Verified ID + photo ID + selfie, paid Azure account. **Individual developers restricted mainly to US & Canada** | Whether India individual sign-ups are currently supported (docs restrict individual accounts primarily to US/Canada; outside requires an organization) |
+| **SignPath Foundation** | **$0** (free for qualifying OSS) | OSI-approved license (MIT qualifies), no dual/commercial license, no proprietary code, active repo, **already has public releases**, clear docs; certificate lists **SignPath Foundation** as publisher; builds run via approved CI | **Not verified by me:** whether SignPath approves an *unofficial fork* rather than upstream, and current review wait time |
+| **Microsoft Artifact Signing** *(formerly Azure Trusted Signing)* | **$9.99/mo** Basic (5,000 signs/mo) or **$99.99/mo** Premium | Cloud HSM (no USB token), Entra Verified ID + photo ID + selfie, paid Azure account. **Individual developers restricted mainly to US & Canada** | **Not verified by me:** whether individual sign-ups in **India** are supported (Microsoft docs restrict individual developers mainly to US/Canada; outside requires an organization) |
 | **Certum Open Source Code Signing** | From **~€25/year** net (base/renewal; higher first year if buying a physical card/token instead of cloud SimplySign) | Strictly for open-source code; certificate names you as "Open Source Developer" | Exact shipping cost / local tax to your region |
 
 ### Short note you can send your friends (SHA-256 check)
-> Before running `WindowsFall-Setup-x64.msi`, open PowerShell in your Downloads folder and run:
+> Before running `WindowsFall-windows-x64.msi` (or `WindowsFall-portable-x64.zip`), open PowerShell in your Downloads folder and run:
 > ```powershell
-> Get-FileHash .\WindowsFall-Setup-x64.msi -Algorithm SHA256
+> Get-FileHash .\WindowsFall-windows-x64.msi -Algorithm SHA256
 > ```
 > Compare the printed code with the matching line in `SHA256SUMS` on my GitHub Releases page. If even one letter is different, delete the file and do not run it. Never turn off Windows Defender.
 
@@ -134,14 +134,14 @@ The existing [.github/workflows/release.yml](file:///D:/wf/.github/workflows/rel
 ### English — Install in 3 Steps
 > **WindowsFall** is an **unofficial** Windows edition of [Freefall](https://github.com/walidboulanouar/freefall) by `walidboulanouar` (MIT licensed).
 
-1. **Download & check:** Download `WindowsFall-Setup-x64.msi` and `SHA256SUMS` from the Releases page. Check the fingerprint with `Get-FileHash .\WindowsFall-Setup-x64.msi -Algorithm SHA256`.
+1. **Download & check:** Download `WindowsFall-windows-x64.msi` (or `WindowsFall-portable-x64.zip`) and `SHA256SUMS` from the Releases page. Check the fingerprint with `Get-FileHash .\WindowsFall-windows-x64.msi -Algorithm SHA256`.
 2. **Install & open:** Double-click the installer (if Windows shows a SmartScreen note on an unsigned beta build, click **More info → Run anyway** only after checking the SHA-256). Open **WindowsFall** from the Start menu and look for the blue falling-cursor icon in the bottom-right taskbar (or under the **`^`** arrow).
 3. **Choose a model & talk:** Pick **Demo** (free, offline) or enter your own API key (saved in Windows Credential Manager), accept the privacy notice, then hold **`Ctrl+Space`** to talk. Press **`Esc` twice** anytime to stop, or right-click the tray icon → **Quit**.
 
 ### తెలుగు — 3 సులభమైన దశల్లో ఇన్‌స్టాల్ చేయండి
 > **WindowsFall** అనేది `walidboulanouar` రూపొందించిన [Freefall](https://github.com/walidboulanouar/freefall) (MIT లైసెన్స్) యొక్క **అనధికారిక** Windows రూపం.
 
-1. **డౌన్‌లోడ్ చేసి తనిఖీ చేయండి:** Releases పేజీ నుండి `WindowsFall-Setup-x64.msi` మరియు `SHA256SUMS` డౌన్‌లోడ్ చేయండి. PowerShell లో `Get-FileHash .\WindowsFall-Setup-x64.msi -Algorithm SHA256` రన్ చేసి కోడ్ సరిపోతుందో చూడండి.
+1. **డౌన్‌లోడ్ చేసి తనిఖీ చేయండి:** Releases పేజీ నుండి `WindowsFall-windows-x64.msi` (లేదా `WindowsFall-portable-x64.zip`) మరియు `SHA256SUMS` డౌన్‌లోడ్ చేయండి. PowerShell లో `Get-FileHash .\WindowsFall-windows-x64.msi -Algorithm SHA256` రన్ చేసి కోడ్ సరిపోతుందో చూడండి.
 2. **ఇన్‌స్టాల్ చేసి తెరవండి:** ఇన్‌స్టాలర్‌ను డబుల్-క్లిక్ చేయండి (సైన్ చేయని బీటా బిల్డ్‌కు SmartScreen హెచ్చరిక వస్తే, SHA-256 సరిపోయిన తర్వాతే **More info → Run anyway** క్లిక్ చేయండి). Start menu నుండి **WindowsFall** తెరిచి, టాస్క్‌బార్ కుడివైపు కింద (లేదా **`^`** బాణం కింద) నీలం రంగు ఐకాన్ చూడండి.
 3. **మోడల్ ఎంచుకుని మాట్లాడండి:** **Demo** (ఉచితం, ఆఫ్‌లైన్) ఎంచుకోండి లేదా మీ స్వంత API కీ ఇవ్వండి (Windows Credential Manager లో భద్రంగా ఉంటుంది). ప్రైవసీ నోటీసు అంగీకరించి **`Ctrl+Space`** నొక్కి పట్టుకుని మాట్లాడండి. ఎప్పుడైనా ఆపడానికి **`Esc` రెండుసార్లు** నొక్కండి, లేదా ట్రే ఐకాన్‌పై రైట్-క్లిక్ → **Quit** చేయండి.
 
