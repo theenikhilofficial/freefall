@@ -380,6 +380,216 @@ fn run_tray_cli(args: &[String]) -> i32 {
 }
 
 #[cfg(windows)]
+fn effective_stt_for(settings: &freefall_client_core::settings::Settings) -> String {
+    let has_local_whisper_small = win::storage::data_dir()
+        .map(|d| d.join("models").join("whisper-small-quantized").is_dir())
+        .unwrap_or(false);
+    freefall_client_core::ui::resolve_effective_stt(
+        &settings.provider,
+        &settings.model,
+        &settings.stt,
+        settings.local_whisper,
+        has_local_whisper_small,
+    )
+}
+
+#[cfg(windows)]
+fn drain_mic_into(mic: &win::audio::WasapiCapture, buf: &mut audio_cli::BoundedAudioBuffer) {
+    let lvl = freefall_client_core::audio::AudioSource::level_dbfs(mic);
+    for chunk in mic.drain_chunks() {
+        buf.push(chunk, lvl);
+    }
+}
+
+#[cfg(windows)]
+enum WorkerInput {
+    Text(String),
+    Voice {
+        source: audio_cli::BoundedAudioBuffer,
+        pointer: Option<[f64; 2]>,
+    },
+}
+
+#[cfg(windows)]
+struct WorkerLaunch {
+    brain_url: String,
+    mode: freefall_client_core::protocol::Mode,
+    target_binding: Option<freefall_client_core::privacy::TargetBinding>,
+    target_label: Option<String>,
+    input: WorkerInput,
+    monitor: std::sync::Arc<win::monitor::Monitor>,
+    quit_req: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tray: std::sync::Arc<win::tray::TrayHandle>,
+    ui: std::sync::Arc<win::window::MainWindow>,
+    idle_detail: std::sync::Arc<std::sync::Mutex<String>>,
+    wake_event: std::sync::Arc<win::monitor::StopEvent>,
+}
+
+#[cfg(windows)]
+fn spawn_command_worker(
+    mut launch: WorkerLaunch,
+    cancel_slot: &mut Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Option<std::thread::JoinHandle<()>> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use freefall_client_core::brain::{TrayState, loopback_host_port};
+    use freefall_client_core::safety::{UserEvent, UserEventKind};
+    use freefall_client_core::ui::{StatusCardState, low_mic_warning};
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    *cancel_slot = Some(Arc::clone(&cancel));
+    let ui_err = Arc::clone(&launch.ui);
+    let busy_err = Arc::clone(&launch.busy);
+
+    let (heard_label, mic_warn) = match &launch.input {
+        WorkerInput::Text(t) => (t.clone(), None),
+        WorkerInput::Voice { source, .. } => (
+            "(voice via Ctrl+Space)".into(),
+            low_mic_warning(source.peak_dbfs()).map(str::to_string),
+        ),
+    };
+
+    let handle = std::thread::Builder::new()
+        .name("windowsfall-ui-run".into())
+        .spawn(move || {
+            let summary = (|| -> (String, TrayState, String) {
+                if let Err(e) = win::init() {
+                    return (format!("Error: {e}"), TrayState::Idle, "error".into());
+                }
+                let (host, port) = match loopback_host_port(&launch.brain_url) {
+                    Ok(hp) => hp,
+                    Err(e) => return (format!("Error: {e}"), TrayState::Idle, "invalid url".into()),
+                };
+                let deadline = Instant::now() + freefall_client_core::brain::STARTUP_TIMEOUT;
+                while !win::brain::is_port_listening(&host, port) {
+                    if cancel.load(Ordering::SeqCst)
+                        || launch.quit_req.load(Ordering::SeqCst)
+                        || launch.monitor.is_stopped()
+                    {
+                        return ("Stopped by user.".into(), TrayState::Paused, "stopped".into());
+                    }
+                    if Instant::now() >= deadline {
+                        return (
+                            format!("Brain did not answer on {host}:{port} in time (see brain.log)."),
+                            TrayState::Idle,
+                            "brain timeout".into(),
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+
+                let _ = launch.monitor.drain();
+                let backends = match win::backends_with_stop(launch.target_binding, Some(launch.monitor.stop_event())) {
+                    Ok(b) => b,
+                    Err(e) => return (format!("Error: {e}"), TrayState::Idle, "backend error".into()),
+                };
+                let cancel_hooks = Arc::clone(&cancel);
+                let mon_hooks = Arc::clone(&launch.monitor);
+                let hooks = freefall_client_core::runner::RunHooks {
+                    target: launch
+                        .target_binding
+                        .unwrap_or(freefall_client_core::runner::FAKE_TARGET),
+                    user_events: Box::new(move || {
+                        if cancel_hooks.load(Ordering::SeqCst) {
+                            return vec![
+                                UserEvent {
+                                    kind: UserEventKind::KeyDown { escape: true },
+                                    tag: 0,
+                                    t: 0.0,
+                                },
+                                UserEvent {
+                                    kind: UserEventKind::KeyDown { escape: true },
+                                    tag: 0,
+                                    t: 0.0,
+                                },
+                            ];
+                        }
+                        mon_hooks.drain()
+                    }),
+                };
+                let args = freefall_client_core::runner::Args {
+                    brain: launch.brain_url,
+                    private: launch.target_label,
+                    mode: launch.mode,
+                    text: match &launch.input {
+                        WorkerInput::Text(t) => Some(t.clone()),
+                        WorkerInput::Voice { .. } => None,
+                    },
+                    seconds: 60,
+                    fake: false,
+                };
+                let mut lines = Vec::new();
+                let outcome = match &mut launch.input {
+                    WorkerInput::Text(_) => {
+                        freefall_client_core::runner::run_with_output(CLIENT_NAME, &args, backends, hooks, |line| {
+                            lines.push(line)
+                        })
+                    }
+                    WorkerInput::Voice { source, pointer } => freefall_client_core::runner::run_audio_with_output(
+                        CLIENT_NAME,
+                        &args,
+                        backends,
+                        hooks,
+                        source,
+                        *pointer,
+                        |line| lines.push(line),
+                    )
+                    .map(|_| ()),
+                };
+                let msg = summarize_task_lines(&lines, outcome);
+                if cancel.load(Ordering::SeqCst) || launch.monitor.is_stopped() {
+                    (msg, TrayState::Paused, "stopped".into())
+                } else {
+                    let d = launch
+                        .idle_detail
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| "ready".into());
+                    (msg, TrayState::Idle, d)
+                }
+            })();
+
+            launch.tray.set_state(summary.1, summary.2.clone());
+            launch.ui.post_update(win::window::UiUpdate::SetStatus {
+                status: StatusCardState {
+                    heard: heard_label,
+                    doing: "Finished".into(),
+                    result: summary.0,
+                    warning: mic_warn,
+                },
+                tray_state: summary.1,
+                header_detail: summary.2,
+                running_task: false,
+            });
+            launch.busy.store(false, Ordering::SeqCst);
+            launch.wake_event.signal();
+        });
+
+    match handle {
+        Ok(j) => Some(j),
+        Err(e) => {
+            busy_err.store(false, Ordering::SeqCst);
+            *cancel_slot = None;
+            ui_err.post_update(win::window::UiUpdate::SetStatus {
+                status: StatusCardState {
+                    heard: String::new(),
+                    doing: "Worker error".into(),
+                    result: format!("Could not start worker: {e}"),
+                    warning: None,
+                },
+                tray_state: TrayState::Idle,
+                header_detail: "error".into(),
+                running_task: false,
+            });
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
 fn key_status_for_provider(provider: &str, store: &dyn freefall_client_core::secrets::KeyStore) -> String {
     if !freefall_client_core::ui::provider_needs_key(provider) {
         return "No API key needed".into();
@@ -444,7 +654,7 @@ fn start_supervisor_if_ready(
     ) else {
         return;
     };
-    brain_cfg.stt = settings.stt.clone();
+    brain_cfg.stt = effective_stt_for(settings);
     brain_cfg.stt_language = settings.voice_language.clone();
 
     let tray_status = std::sync::Arc::clone(tray);
@@ -521,14 +731,16 @@ fn summarize_task_lines(lines: &[String], outcome: Result<(), String>) -> String
 fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    use freefall_client_core::audio::{consent_recipients, disclosure_summary};
-    use freefall_client_core::brain::{TrayState, loopback_host_port, provider_by_name};
-    use freefall_client_core::safety::{UserEvent, UserEventKind};
+    use freefall_client_core::audio::{check_audio_consent, consent_recipients, disclosure_summary};
+    use freefall_client_core::brain::{TrayState, provider_by_name};
+    use freefall_client_core::protocol::Mode;
     use freefall_client_core::secrets::{KeyStore, SecretValue, redact};
     use freefall_client_core::settings::Settings;
-    use freefall_client_core::ui::{StatusCardState, default_model_for_provider, validate_ui_run};
+    use freefall_client_core::ui::{
+        StatusCardState, default_model_for_provider, low_mic_warning, provider_needs_key, validate_ui_run,
+    };
 
     let _single = match win::tray::SingleInstance::acquire() {
         Ok(s) => s,
@@ -655,11 +867,12 @@ fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
     } else {
         settings.model.clone()
     };
+    let initial_stt = effective_stt_for(&settings);
     let initial_snapshot = win::window::UiSnapshot {
         provider: settings.provider.clone(),
         model: initial_model,
         disclosure_accepted: settings.disclosure_accepted,
-        disclosure_summary: disclosure_summary(&settings.provider, &settings.stt),
+        disclosure_summary: disclosure_summary(&settings.provider, &initial_stt),
         key_status: key_status_for_provider(&settings.provider, &store),
         apps: win::probe::list_selectable_apps(),
         tray_state: TrayState::Idle,
@@ -668,7 +881,7 @@ fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
             heard: String::new(),
             doing: "Ready".into(),
             result: if settings.disclosure_accepted {
-                "Type a command above and press Enter (Practice mode clicks nothing).".into()
+                "Hold Ctrl+Space to speak, or type a command above + Enter (Practice mode clicks nothing).".into()
             } else {
                 "Step 1: Choose an AI provider (or Demo) and click Accept above.".into()
             },
@@ -710,6 +923,10 @@ fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
     let mut paused = false;
     // Lazy microphone stream: None when idle (no audio thread, no mic DLLs loaded).
     let mut active_mic: Option<win::audio::WasapiCapture> = None;
+    let mut mic_buffer = audio_cli::BoundedAudioBuffer::default();
+    let mut active_mode = Mode::DryRun;
+    let mut active_target_binding: Option<freefall_client_core::privacy::TargetBinding> = None;
+    let mut active_target_label: Option<String> = None;
     let aux_busy = Arc::new(AtomicBool::new(false));
     let active_run_busy = Arc::new(AtomicBool::new(false));
     let mut active_run_cancel: Option<Arc<AtomicBool>> = None;
@@ -814,7 +1031,7 @@ fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
                     ui.post_update(win::window::UiUpdate::SetKeyStatus(ks));
                     ui.post_update(win::window::UiUpdate::SetConsent {
                         accepted: settings.disclosure_accepted,
-                        summary: disclosure_summary(&settings.provider, &settings.stt),
+                        summary: disclosure_summary(&settings.provider, &effective_stt_for(&settings)),
                         status_note: format!("Selected {} ({}).", settings.provider, settings.model),
                     });
                     paused = false;
@@ -950,13 +1167,14 @@ fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
                 win::window::UiCommand::AcceptConsent { provider, model } => {
                     settings.provider = provider;
                     settings.model = model;
+                    let stt_eff = effective_stt_for(&settings);
                     settings.disclosure_accepted = true;
-                    settings.disclosure_providers = consent_recipients(&settings.provider, &settings.stt);
+                    settings.disclosure_providers = consent_recipients(&settings.provider, &stt_eff);
                     let _ = settings.save_atomic(&settings_path);
                     ui.post_update(win::window::UiUpdate::SetConsent {
                         accepted: true,
-                        summary: disclosure_summary(&settings.provider, &settings.stt),
-                        status_note: "Consent accepted. Type a command below and press Enter.".into(),
+                        summary: disclosure_summary(&settings.provider, &stt_eff),
+                        status_note: "Consent accepted. Hold Ctrl+Space to speak or type below.".into(),
                     });
                     if supervisor.is_none() || paused {
                         paused = false;
@@ -979,9 +1197,18 @@ fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
                     tray.set_state(TrayState::Paused, "consent revoked");
                     ui.post_update(win::window::UiUpdate::SetConsent {
                         accepted: false,
-                        summary: disclosure_summary(&settings.provider, &settings.stt),
+                        summary: disclosure_summary(&settings.provider, &effective_stt_for(&settings)),
                         status_note: "Consent revoked — commands are paused until you click Accept.".into(),
                     });
+                }
+                win::window::UiCommand::ModeChanged {
+                    mode,
+                    target_binding,
+                    target_label,
+                } => {
+                    active_mode = mode;
+                    active_target_binding = target_binding;
+                    active_target_label = target_label;
                 }
                 win::window::UiCommand::RunText {
                     provider,
@@ -1107,134 +1334,26 @@ fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
                     });
                     tray.set_state(TrayState::Thinking, clean_text.clone());
 
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    active_run_cancel = Some(Arc::clone(&cancel));
-                    let brain_url = settings.brain_url.clone();
-                    let monitor_w = Arc::clone(&monitor);
-                    let cancel_w = Arc::clone(&cancel);
-                    let quit_w = Arc::clone(&quit_req);
-                    let busy_w = Arc::clone(&active_run_busy);
-                    let tray_w = Arc::clone(&tray);
-                    let ui_w = Arc::clone(&ui);
-                    let detail_w = Arc::clone(&idle_detail);
-                    let wake_w = Arc::clone(&wake_event);
-
-                    let handle = std::thread::Builder::new()
-                        .name("windowsfall-ui-run".into())
-                        .spawn(move || {
-                            let summary = (|| -> (String, TrayState, String) {
-                                if let Err(e) = win::init() {
-                                    return (format!("Error: {e}"), TrayState::Idle, "error".into());
-                                }
-                                let (host, port) = match loopback_host_port(&brain_url) {
-                                    Ok(hp) => hp,
-                                    Err(e) => return (format!("Error: {e}"), TrayState::Idle, "invalid url".into()),
-                                };
-                                let deadline = Instant::now() + freefall_client_core::brain::STARTUP_TIMEOUT;
-                                while !win::brain::is_port_listening(&host, port) {
-                                    if cancel_w.load(Ordering::SeqCst)
-                                        || quit_w.load(Ordering::SeqCst)
-                                        || monitor_w.is_stopped()
-                                    {
-                                        return ("Stopped by user.".into(), TrayState::Paused, "stopped".into());
-                                    }
-                                    if Instant::now() >= deadline {
-                                        return (
-                                            format!("Brain did not answer on {host}:{port} in time (see brain.log)."),
-                                            TrayState::Idle,
-                                            "brain timeout".into(),
-                                        );
-                                    }
-                                    std::thread::sleep(Duration::from_millis(150));
-                                }
-
-                                let _ = monitor_w.drain();
-                                let backends =
-                                    match win::backends_with_stop(target_binding, Some(monitor_w.stop_event())) {
-                                        Ok(b) => b,
-                                        Err(e) => {
-                                            return (format!("Error: {e}"), TrayState::Idle, "backend error".into());
-                                        }
-                                    };
-                                let cancel_hooks = Arc::clone(&cancel_w);
-                                let mon_hooks = Arc::clone(&monitor_w);
-                                let hooks = freefall_client_core::runner::RunHooks {
-                                    target: target_binding.unwrap_or(freefall_client_core::runner::FAKE_TARGET),
-                                    user_events: Box::new(move || {
-                                        if cancel_hooks.load(Ordering::SeqCst) {
-                                            return vec![
-                                                UserEvent {
-                                                    kind: UserEventKind::KeyDown { escape: true },
-                                                    tag: 0,
-                                                    t: 0.0,
-                                                },
-                                                UserEvent {
-                                                    kind: UserEventKind::KeyDown { escape: true },
-                                                    tag: 0,
-                                                    t: 0.0,
-                                                },
-                                            ];
-                                        }
-                                        mon_hooks.drain()
-                                    }),
-                                };
-                                let args = freefall_client_core::runner::Args {
-                                    brain: brain_url,
-                                    private: valid_target,
-                                    mode: valid_mode,
-                                    text: Some(clean_text.clone()),
-                                    seconds: 60,
-                                    fake: false,
-                                };
-                                let mut lines = Vec::new();
-                                let outcome = freefall_client_core::runner::run_with_output(
-                                    CLIENT_NAME,
-                                    &args,
-                                    backends,
-                                    hooks,
-                                    |line| lines.push(line),
-                                );
-                                let msg = summarize_task_lines(&lines, outcome);
-                                if cancel_w.load(Ordering::SeqCst) || monitor_w.is_stopped() {
-                                    (msg, TrayState::Paused, "stopped".into())
-                                } else {
-                                    let d = detail_w.lock().map(|g| g.clone()).unwrap_or_else(|_| "ready".into());
-                                    (msg, TrayState::Idle, d)
-                                }
-                            })();
-
-                            tray_w.set_state(summary.1, summary.2.clone());
-                            ui_w.post_update(win::window::UiUpdate::SetStatus {
-                                status: StatusCardState {
-                                    heard: clean_text,
-                                    doing: "Finished".into(),
-                                    result: summary.0,
-                                    warning: None,
-                                },
-                                tray_state: summary.1,
-                                header_detail: summary.2,
-                                running_task: false,
-                            });
-                            busy_w.store(false, Ordering::SeqCst);
-                            wake_w.signal();
-                        });
-                    match handle {
-                        Ok(j) => active_run_join = Some(j),
-                        Err(e) => {
-                            active_run_busy.store(false, Ordering::SeqCst);
-                            ui.post_update(win::window::UiUpdate::SetStatus {
-                                status: StatusCardState {
-                                    heard: String::new(),
-                                    doing: "Worker error".into(),
-                                    result: format!("Could not start worker: {e}"),
-                                    warning: None,
-                                },
-                                tray_state: TrayState::Idle,
-                                header_detail: "error".into(),
-                                running_task: false,
-                            });
-                        }
-                    }
+                    active_mode = valid_mode;
+                    active_target_binding = target_binding;
+                    active_target_label = valid_target.clone();
+                    active_run_join = spawn_command_worker(
+                        WorkerLaunch {
+                            brain_url: settings.brain_url.clone(),
+                            mode: valid_mode,
+                            target_binding,
+                            target_label: valid_target,
+                            input: WorkerInput::Text(clean_text),
+                            monitor: Arc::clone(&monitor),
+                            quit_req: Arc::clone(&quit_req),
+                            busy: Arc::clone(&active_run_busy),
+                            tray: Arc::clone(&tray),
+                            ui: Arc::clone(&ui),
+                            idle_detail: Arc::clone(&idle_detail),
+                            wake_event: Arc::clone(&wake_event),
+                        },
+                        &mut active_run_cancel,
+                    );
                 }
                 win::window::UiCommand::Stop => {
                     if let Some(cancel) = &active_run_cancel {
@@ -1264,6 +1383,7 @@ fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
             if let Some(mut mic) = active_mic.take() {
                 freefall_client_core::audio::AudioSource::stop(&mut mic);
             }
+            freefall_client_core::audio::AudioSource::stop(&mut mic_buffer);
             if let Some(mut sup) = supervisor.take() {
                 sup.stop();
             }
@@ -1285,39 +1405,186 @@ fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
             if let Some(mut mic) = active_mic.take() {
                 freefall_client_core::audio::AudioSource::stop(&mut mic);
             }
+            freefall_client_core::audio::AudioSource::stop(&mut mic_buffer);
             freefall_client_core::ptt::handle_single_esc(&mut esc_stub);
         }
         let ptt_flags = monitor.poll_ptt();
         if !paused && ptt_flags != 0 {
             if monitor.is_ptt_held() {
-                if let Err(err) = freefall_client_core::audio::check_audio_consent(&settings) {
+                if active_run_busy.load(Ordering::SeqCst) {
+                    ui.post_update(win::window::UiUpdate::SetStatus {
+                        status: StatusCardState {
+                            heard: String::new(),
+                            doing: "Busy".into(),
+                            result: "Wait for the current command to finish or click Stop first.".into(),
+                            warning: None,
+                        },
+                        tray_state: TrayState::Thinking,
+                        header_detail: "busy".into(),
+                        running_task: true,
+                    });
+                } else if let Err(err) = check_audio_consent(&settings) {
                     eprintln!("ptt audio refused: {err}");
+                    ui.show();
+                    ui.post_update(win::window::UiUpdate::SetStatus {
+                        status: StatusCardState {
+                            heard: String::new(),
+                            doing: "Consent needed".into(),
+                            result: "Click Accept above first before using Ctrl+Space voice commands.".into(),
+                            warning: None,
+                        },
+                        tray_state: TrayState::Idle,
+                        header_detail: "consent required".into(),
+                        running_task: false,
+                    });
                     tray.set_state(TrayState::Idle, "consent required: accept in WindowsFall window");
+                } else if active_mode == Mode::Background && active_target_binding.is_none() {
+                    ui.post_update(win::window::UiUpdate::SetStatus {
+                        status: StatusCardState {
+                            heard: String::new(),
+                            doing: "Pick Target app".into(),
+                            result: "Pick an open app in Target app first (or switch to Practice mode).".into(),
+                            warning: None,
+                        },
+                        tray_state: TrayState::Idle,
+                        header_detail: "pick target app".into(),
+                        running_task: false,
+                    });
+                } else if provider_needs_key(&settings.provider)
+                    && provider_by_name(&settings.provider)
+                        .key_env
+                        .is_some_and(|env_name| matches!(store.get(env_name), Ok(None) | Err(_)))
+                {
+                    ui.post_update(win::window::UiUpdate::SetStatus {
+                        status: StatusCardState {
+                            heard: String::new(),
+                            doing: "API key required".into(),
+                            result: format!(
+                                "Save your {} API key first (or switch Provider to Demo).",
+                                settings.provider
+                            ),
+                            warning: None,
+                        },
+                        tray_state: TrayState::Idle,
+                        header_detail: "waiting for API key".into(),
+                        running_task: false,
+                    });
+                } else if effective_stt_for(&settings).is_empty() {
+                    ui.post_update(win::window::UiUpdate::SetStatus {
+                        status: StatusCardState {
+                            heard: String::new(),
+                            doing: "Speech-to-text unavailable".into(),
+                            result: "Pick Gemini (uses your Gemini key) or type your command below.".into(),
+                            warning: None,
+                        },
+                        tray_state: TrayState::Idle,
+                        header_detail: "no voice stt".into(),
+                        running_task: false,
+                    });
                 } else {
+                    mic_buffer = audio_cli::BoundedAudioBuffer::default();
                     let dev = (!settings.audio_device.is_empty()).then_some(settings.audio_device.as_str());
                     match win::audio::WasapiCapture::start(dev) {
                         Ok(cap) => {
                             active_mic = Some(cap);
-                            tray.set_state(TrayState::Listening, "push-to-talk");
+                            tray.set_state(TrayState::Listening, "Ctrl+Space held — speak now");
+                            ui.post_update(win::window::UiUpdate::SetStatus {
+                                status: StatusCardState {
+                                    heard: String::new(),
+                                    doing: "Listening (Ctrl+Space held)...".into(),
+                                    result: "Speak your command now, then release Ctrl+Space.".into(),
+                                    warning: None,
+                                },
+                                tray_state: TrayState::Listening,
+                                header_detail: "listening".into(),
+                                running_task: true,
+                            });
                         }
                         Err(err) => {
                             eprintln!("ptt audio error: {err}");
                             tray.set_state(TrayState::Idle, err.to_string());
+                            ui.post_update(win::window::UiUpdate::SetStatus {
+                                status: StatusCardState {
+                                    heard: String::new(),
+                                    doing: "Microphone error".into(),
+                                    result: err.to_string(),
+                                    warning: None,
+                                },
+                                tray_state: TrayState::Idle,
+                                header_detail: "mic error".into(),
+                                running_task: false,
+                            });
                         }
                     }
                 }
-            } else {
-                if let Some(mut mic) = active_mic.take() {
-                    freefall_client_core::audio::AudioSource::stop(&mut mic);
+            } else if let Some(mut mic) = active_mic.take() {
+                drain_mic_into(&mic, &mut mic_buffer);
+                freefall_client_core::audio::AudioSource::stop(&mut mic);
+                drain_mic_into(&mic, &mut mic_buffer);
+                drop(mic);
+                let mut captured = std::mem::take(&mut mic_buffer);
+                let peak = captured.peak_dbfs();
+                let mic_warn = low_mic_warning(peak).map(str::to_string);
+                if captured.is_empty() {
+                    let d = idle_detail.lock().map(|g| g.clone()).unwrap_or_default();
+                    tray.set_state(TrayState::Idle, d.clone());
+                    ui.post_update(win::window::UiUpdate::SetStatus {
+                        status: StatusCardState {
+                            heard: String::new(),
+                            doing: "Ready".into(),
+                            result: "Too short — hold Ctrl+Space while speaking your command.".into(),
+                            warning: mic_warn,
+                        },
+                        tray_state: TrayState::Idle,
+                        header_detail: d,
+                        running_task: false,
+                    });
+                } else if active_run_busy.swap(true, Ordering::SeqCst) {
+                    freefall_client_core::audio::AudioSource::stop(&mut captured);
+                } else {
+                    tray.set_state(TrayState::Thinking, "understanding voice command");
+                    ui.post_update(win::window::UiUpdate::SetStatus {
+                        status: StatusCardState {
+                            heard: "(sending voice...)".into(),
+                            doing: "Understanding what you said...".into(),
+                            result: "Transcribing speech & reading screen...".into(),
+                            warning: mic_warn,
+                        },
+                        tray_state: TrayState::Thinking,
+                        header_detail: "thinking".into(),
+                        running_task: true,
+                    });
+                    active_run_join = spawn_command_worker(
+                        WorkerLaunch {
+                            brain_url: settings.brain_url.clone(),
+                            mode: active_mode,
+                            target_binding: active_target_binding,
+                            target_label: active_target_label.clone(),
+                            input: WorkerInput::Voice {
+                                source: captured,
+                                pointer: win::probe::cursor_pos(),
+                            },
+                            monitor: Arc::clone(&monitor),
+                            quit_req: Arc::clone(&quit_req),
+                            busy: Arc::clone(&active_run_busy),
+                            tray: Arc::clone(&tray),
+                            ui: Arc::clone(&ui),
+                            idle_detail: Arc::clone(&idle_detail),
+                            wake_event: Arc::clone(&wake_event),
+                        },
+                        &mut active_run_cancel,
+                    );
                 }
+            } else {
                 let d = idle_detail.lock().map(|g| g.clone()).unwrap_or_default();
                 tray.set_state(TrayState::Idle, d);
             }
         }
         if let Some(mic) = active_mic.as_mut() {
-            let _ = mic.drain_chunks();
+            drain_mic_into(mic, &mut mic_buffer);
         }
-        let _ = monitor.wait_for_wake(Duration::from_secs(1));
+        let wait_ms = if active_mic.is_some() { 80 } else { 1000 };
+        let _ = monitor.wait_for_wake(Duration::from_millis(wait_ms));
     }
     if let Some(cancel) = &active_run_cancel {
         cancel.store(true, Ordering::SeqCst);
@@ -1325,6 +1592,7 @@ fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
     if let Some(mut mic) = active_mic.take() {
         freefall_client_core::audio::AudioSource::stop(&mut mic);
     }
+    freefall_client_core::audio::AudioSource::stop(&mut mic_buffer);
     if let Some(j) = active_run_join.take() {
         let _ = j.join();
     }

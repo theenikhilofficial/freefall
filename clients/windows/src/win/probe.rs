@@ -12,8 +12,8 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -236,6 +236,15 @@ pub fn window_title(h: HWND) -> String {
         return String::new();
     }
     String::from_utf16_lossy(&buf[..n as usize]).trim().to_string()
+}
+
+/// Current cursor coordinates in physical desktop pixels, if readable.
+pub fn cursor_pos() -> Option<[f64; 2]> {
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    // SAFETY: valid POINT out pointer passed to GetCursorPos.
+    unsafe { GetCursorPos(&mut pt) }
+        .ok()
+        .map(|()| [pt.x as f64, pt.y as f64])
 }
 
 /// Visible, non-elevated, selectable desktop apps for the Background-mode picker.

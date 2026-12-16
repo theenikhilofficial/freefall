@@ -120,6 +120,11 @@ pub enum UiCommand {
         provider: String,
         model: String,
     },
+    ModeChanged {
+        mode: Mode,
+        target_binding: Option<TargetBinding>,
+        target_label: Option<String>,
+    },
     RunText {
         provider: String,
         model: String,
@@ -620,7 +625,14 @@ fn build_controls(hwnd: HWND, state: &WindowState) -> Result<(), String> {
         state.font_body,
     )?;
 
-    label("Type a command and press Enter:", 16, 406, 320, 18, state.font_bold)?;
+    label(
+        "Hold Ctrl+Space and speak, or type a command + Enter:",
+        16,
+        406,
+        490,
+        18,
+        state.font_bold,
+    )?;
     let cmd_edit = create_child(
         hwnd,
         dpi,
@@ -1059,6 +1071,36 @@ fn handle_command(hwnd: HWND, state: &mut WindowState, wparam: WPARAM) {
         }
         ID_BTN_REFRESH_APPS if notify == BN_CLICKED => {
             state.emit(UiCommand::RefreshApps);
+        }
+        ID_RADIO_PRACTICE | ID_RADIO_BACKGROUND if notify == BN_CLICKED => {
+            let mode = if is_checked(hwnd, ID_RADIO_BACKGROUND) {
+                Mode::Background
+            } else {
+                Mode::DryRun
+            };
+            let (target_binding, target_label) = if mode == Mode::Background {
+                selected_app(hwnd, state)
+            } else {
+                (None, None)
+            };
+            state.emit(UiCommand::ModeChanged {
+                mode,
+                target_binding,
+                target_label,
+            });
+        }
+        ID_COMBO_TARGET if notify == CBN_SELCHANGE => {
+            let mode = if is_checked(hwnd, ID_RADIO_BACKGROUND) {
+                Mode::Background
+            } else {
+                Mode::DryRun
+            };
+            let (target_binding, target_label) = selected_app(hwnd, state);
+            state.emit(UiCommand::ModeChanged {
+                mode,
+                target_binding,
+                target_label,
+            });
         }
         ID_BTN_SEND if notify == BN_CLICKED => {
             let provider = read_ctrl_text(hwnd, ID_COMBO_PROVIDER);

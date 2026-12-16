@@ -3,13 +3,84 @@
 //!
 //! No audio samples are ever logged or written to disk.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::Client;
-use freefall_client_core::audio::{AudioError, AudioSource, check_audio_consent};
+use freefall_client_core::audio::{
+    AudioError, AudioSource, CHUNK_MS, MAX_TALK_SECS, SILENCE_DBFS, check_audio_consent,
+};
 use freefall_client_core::protocol::Mode;
 use freefall_client_core::settings::Settings;
 use freefall_client_core::transport::Transport;
+
+/// Hard bounded utterance length matching `MAX_TALK_S` (3,000 * 40 ms = 120 s).
+pub const MAX_UTTERANCE_CHUNKS: usize = MAX_TALK_SECS * 1_000 / CHUNK_MS;
+
+/// Bounded in-RAM PCM16 utterance buffer used by push-to-talk; zeroes chunks on drop.
+#[derive(Debug)]
+pub struct BoundedAudioBuffer {
+    chunks: VecDeque<Vec<u8>>,
+    peak_dbfs: f32,
+    cap: usize,
+}
+
+impl Default for BoundedAudioBuffer {
+    fn default() -> Self {
+        Self::new(MAX_UTTERANCE_CHUNKS)
+    }
+}
+
+impl BoundedAudioBuffer {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            peak_dbfs: SILENCE_DBFS,
+            cap: cap.max(1),
+        }
+    }
+
+    pub fn push(&mut self, chunk: Vec<u8>, level_dbfs: f32) {
+        if level_dbfs.is_finite() && level_dbfs > self.peak_dbfs {
+            self.peak_dbfs = level_dbfs;
+        }
+        while self.chunks.len() >= self.cap {
+            if let Some(mut old) = self.chunks.pop_front() {
+                old.fill(0);
+            }
+        }
+        self.chunks.push_back(chunk);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    pub fn peak_dbfs(&self) -> f32 {
+        self.peak_dbfs
+    }
+}
+
+impl AudioSource for BoundedAudioBuffer {
+    fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, AudioError> {
+        Ok(self.chunks.pop_front())
+    }
+
+    fn level_dbfs(&self) -> f32 {
+        self.peak_dbfs
+    }
+
+    fn stop(&mut self) {
+        for mut c in self.chunks.drain(..) {
+            c.fill(0);
+        }
+    }
+}
+
+impl Drop for BoundedAudioBuffer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioStreamReport {
@@ -26,7 +97,7 @@ pub struct AudioStreamReport {
 pub fn stream_audio_turn<T: Transport>(
     settings: &Settings,
     source: &mut dyn AudioSource,
-    client: &mut Client<T>,
+    client: &mut freefall_client_core::Client<T>,
     pointer: Option<[f64; 2]>,
     timeout: Duration,
 ) -> Result<AudioStreamReport, AudioError> {
@@ -99,6 +170,7 @@ pub fn stream_audio_turn<T: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use freefall_client_core::Client;
     use freefall_client_core::ClientConfig;
     use freefall_client_core::audio::WavSource;
     use freefall_client_core::fakes;
@@ -174,5 +246,19 @@ mod tests {
             }
             assert!(saw_end, "expected input.audio.end");
         }
+    }
+
+    #[test]
+    fn bounded_audio_buffer_drops_oldest_tracks_peak_and_clears_on_drop() {
+        let mut buf = BoundedAudioBuffer::new(2);
+        buf.push(vec![1u8; 4], -42.0);
+        buf.push(vec![2u8; 4], -18.5);
+        buf.push(vec![3u8; 4], -30.0);
+        assert_eq!(buf.peak_dbfs(), -18.5);
+        assert_eq!(buf.next_chunk().unwrap(), Some(vec![2u8; 4]));
+        assert_eq!(buf.next_chunk().unwrap(), Some(vec![3u8; 4]));
+        assert_eq!(buf.next_chunk().unwrap(), None);
+        buf.stop();
+        assert!(buf.is_empty());
     }
 }
