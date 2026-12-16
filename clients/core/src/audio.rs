@@ -354,7 +354,7 @@ pub fn parse_wav_pcm16(bytes: &[u8]) -> Result<(Vec<i16>, u32), AudioError> {
         ));
     }
     let data = data_slice.ok_or_else(|| AudioError::FormatUnsupported("WAV has no data chunk".into()))?;
-    if !data.len().is_multiple_of(channels as usize * 2) {
+    if data.len() % (channels as usize * 2) != 0 {
         return Err(AudioError::FormatUnsupported("WAV data is not frame-aligned".into()));
     }
     let samples = interleaved_i16_to_mono_i16(data, channels as usize);

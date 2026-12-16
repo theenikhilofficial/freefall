@@ -187,7 +187,7 @@ impl<T: Transport> Client<T> {
 
     /// Stream one 24 kHz mono PCM16 LE chunk (`MediaKind::AudioIn = 2`).
     pub fn send_audio(&mut self, pcm16_le: &[u8]) -> Result<(), String> {
-        if !pcm16_le.len().is_multiple_of(2) {
+        if pcm16_le.len() % 2 != 0 {
             return Err("audio chunk must have an even byte length (PCM16)".into());
         }
         self.audio_seq = self.audio_seq.wrapping_add(1);
