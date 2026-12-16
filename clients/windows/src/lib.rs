@@ -54,6 +54,15 @@ pub fn disclosure(a: &Args) -> String {
     )
 }
 
+/// GUI-subsystem entry point for `windowsfall.exe`: launching with no
+/// arguments starts the tray icon + local brain (no console window).
+pub fn main_gui() -> i32 {
+    if std::env::args().len() <= 1 {
+        return run_tray_cli(&[]);
+    }
+    main()
+}
+
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
