@@ -140,15 +140,22 @@ Default mode: Dry-run (Demo provider, no key, no network, injects nothing).
 "@
 [System.IO.File]::WriteAllText((Join-Path $Stage "README-PORTABLE.txt"), $Readme, [System.Text.UTF8Encoding]::new($false))
 
-Write-Host "4/4 Checking for leaked build paths and creating zip"
-$Own = @(Get-Item (Join-Path $Stage "windowsfall.exe"), (Join-Path $Stage "windowsfall-cli.exe"), (Join-Path $Stage "windowsfall-brain.cmd"), (Join-Path $Stage "README-PORTABLE.txt")) +
-  @(Get-ChildItem -Path (Join-Path $SiteDest "freefall") -Recurse -File)
-$Needles = @($Root, $Root.Replace('\', '/'), $CargoHome, $CargoHome.Replace('\', '/'), $BasePythonDir) | Select-Object -Unique
-$Hits = @($Own | Select-String -SimpleMatch -Pattern $Needles -List)
+Write-Host "4/4 Scanning whole bundle for username/profile/build paths and creating zip"
+$AllNeedles = @(
+  $Root, $Root.Replace('\', '/'),
+  $CargoHome, $CargoHome.Replace('\', '/'),
+  $BasePythonDir, $BasePythonDir.Replace('\', '/'),
+  $env:USERNAME,
+  $HOME, $HOME.Replace('\', '/'),
+  $env:USERPROFILE, $env:USERPROFILE.Replace('\', '/')
+) | Where-Object { $_ } | Select-Object -Unique
+$AllFiles = @(Get-ChildItem -Path $Stage -Recurse -File)
+$Hits = @($AllFiles | Select-String -SimpleMatch -Pattern $AllNeedles -List)
 if ($Hits) {
   $Hits | ForEach-Object { Write-Host "LEAK: $($_.Path)" }
-  throw "build-machine paths leaked into shipped files"
+  throw "user/build-machine paths leaked into shipped bundle"
 }
+Write-Host "leak scan clean: $($AllFiles.Count) files scanned, 0 hits"
 Compress-Archive -Path $Stage -DestinationPath $Zip -CompressionLevel Optimal
 $Hash = (Get-FileHash -Algorithm SHA256 $Zip).Hash
 $ZipBytes = (Get-Item $Zip).Length
