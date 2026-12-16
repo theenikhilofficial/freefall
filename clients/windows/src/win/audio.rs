@@ -558,4 +558,164 @@ mod tests {
         );
         assert!(chunks > 0, "expected audio frames within 3 s");
     }
+
+    fn current_process_handles_and_mem() -> (u32, u64, usize) {
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+        let mut handles = 0u32;
+        // SAFETY: queries the current process pseudo-handle.
+        let _ = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut handles) };
+        let pid = std::process::id();
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("$p=Get-Process -Id {pid}; \"$($p.PrivateMemorySize64) $($p.Threads.Count)\""),
+            ])
+            .output()
+            .ok();
+        let (mut priv_b, mut threads) = (0u64, 0usize);
+        if let Some(o) = out {
+            let s = String::from_utf8_lossy(&o.stdout);
+            let mut it = s.split_whitespace();
+            priv_b = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            threads = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        }
+        (handles, priv_b, threads)
+    }
+
+    #[test]
+    #[ignore = "opens real default microphone 60 times (10 warm-up + 20 + 30); run ONLY after user approves"]
+    fn real_mic_fifty_cycles_no_leak() {
+        let mut samples = Vec::new();
+        for cycle in 1..=60 {
+            let mut cap = WasapiCapture::start(None).unwrap_or_else(|e| panic!("cycle {cycle}: {e}"));
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let _ = cap.drain_chunks();
+            cap.stop();
+            if matches!(cycle, 10 | 30 | 60) {
+                let (h, m, t) = current_process_handles_and_mem();
+                eprintln!("cycle={cycle} handles={h} priv_bytes={m} threads={t}");
+                samples.push((cycle, h, m, t));
+            }
+        }
+        let (_, h10, m10, t10) = samples[0];
+        let (_, h30, m30, t30) = samples[1];
+        let (_, h60, m60, t60) = samples[2];
+        eprintln!(
+            "summary 10->30->60: handles {h10}->{h30}->{h60} (10->60 delta {}), priv_bytes {m10}->{m30}->{m60} (10->60 delta {}), threads {t10}->{t30}->{t60} (10->60 delta {})",
+            h60 as i64 - h10 as i64,
+            m60 as i64 - m10 as i64,
+            t60 as i64 - t10 as i64
+        );
+        assert!(h60 <= h10 + 4, "handle count grew after warm-up: {h10} -> {h60}");
+        assert!(t60 <= t10, "thread count grew after warm-up: {t10} -> {t60}");
+    }
+
+    #[test]
+    #[ignore = "3-2-1 beep countdown, records 7 s in RAM, runs local whisper:small (te + auto); run ONLY when user is ready"]
+    fn real_mic_telugu_seven_seconds_in_memory() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        // 3-2-1 countdown with audible beeps (zero files written).
+        for step in ["3", "2", "1"] {
+            eprintln!("{step}...");
+            let _ = Command::new("powershell")
+                .args(["-NoProfile", "-Command", "[console]::Beep(660,150)"])
+                .status();
+            std::thread::sleep(std::time::Duration::from_millis(850));
+        }
+        eprintln!("Speak now (recording 7 seconds in RAM only)...");
+        let _ = Command::new("powershell")
+            .args(["-NoProfile", "-Command", "[console]::Beep(1040,220)"])
+            .status();
+
+        let mut cap = WasapiCapture::start(None).expect("start mic");
+        let start = std::time::Instant::now();
+        let mut pcm = Vec::<u8>::with_capacity(SAMPLE_RATE as usize * 2 * 8);
+        let mut chunks = 0usize;
+        let mut max_db = SILENCE_DBFS;
+        while start.elapsed() < std::time::Duration::from_secs(7) {
+            for c in cap.drain_chunks() {
+                chunks += 1;
+                max_db = max_db.max(cap.level_dbfs());
+                pcm.extend_from_slice(&c);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        cap.stop();
+        for c in cap.drain_chunks() {
+            chunks += 1;
+            pcm.extend_from_slice(&c);
+        }
+        let _ = Command::new("powershell")
+            .args(["-NoProfile", "-Command", "[console]::Beep(520,180)"])
+            .status();
+        eprintln!(
+            "captured: chunks={chunks} bytes={} max_db={max_db:.1} (in RAM only, zero disk writes)",
+            pcm.len()
+        );
+        assert!(!pcm.is_empty(), "no PCM captured");
+        if max_db < -60.0 {
+            eprintln!(
+                "SILENCE DETECTED (max_db={max_db:.1} < -60.0 dBFS): skipping whisper:small so it does not hallucinate on silence. Check Windows Sound > Input volume / mute key and retry."
+            );
+            return;
+        }
+
+        let py = std::env::var("FREEFALL_PYTHON").unwrap_or_else(|_| r"D:\wf\.venv\Scripts\python.exe".into());
+        let models = std::env::var("LOCALAPPDATA")
+            .map(|l| format!(r"{l}\WindowsFall\models"))
+            .expect("LOCALAPPDATA");
+        let script = r#"
+import os, sys, time
+import numpy as np
+import onnx_asr
+import onnxruntime as ort
+from pathlib import Path
+
+pcm = sys.stdin.buffer.read()
+wave = np.frombuffer(pcm[: len(pcm) // 2 * 2], np.int16).astype(np.float32) / 32768.0
+at = np.arange(int(len(wave) * 16000 / 24000)) * 24000 / 16000
+wave16 = np.interp(at, np.arange(len(wave)), wave).astype(np.float32)
+
+opts = ort.SessionOptions()
+opts.intra_op_num_threads = min(4, os.cpu_count() or 1)
+opts.log_severity_level = 3
+model_path = Path(os.environ["FREEFALL_MODELS_DIR"]) / "whisper-small-quantized"
+asr = onnx_asr.load_model("whisper", str(model_path), quantization="quantized", sess_options=opts, providers=["CPUExecutionProvider"])
+
+# Inspect auto-detected language token from Whisper decoder
+inner = asr.asr
+enc = inner._encode(wave16[None, :], np.array([len(wave16)], dtype=np.int64))
+tok_id = int(inner._decoding(enc, np.repeat(inner._detect_lang_input, 1, axis=0), 3)[0, 1])
+inv = {v: k for k, v in inner._tokens.items()}
+detected = inv.get(tok_id, str(tok_id))
+
+t0 = time.perf_counter()
+txt_te = str(asr.recognize(wave16, sample_rate=16000, language="te")).strip()
+ms_te = (time.perf_counter() - t0) * 1000
+print(f"lang='te' | text={txt_te!r} | ms={ms_te:.1f}")
+
+t1 = time.perf_counter()
+txt_auto = str(asr.recognize(wave16, sample_rate=16000)).strip()
+ms_auto = (time.perf_counter() - t1) * 1000
+print(f"lang='auto' | detected={detected} | text={txt_auto!r} | ms={ms_auto:.1f}")
+"#;
+        let mut child = Command::new(py)
+            .args(["-c", script])
+            .env("FREEFALL_MODELS_DIR", &models)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn python whisper:small");
+        child.stdin.take().unwrap().write_all(&pcm).expect("pipe pcm");
+        let out = child.wait_with_output().expect("wait python");
+        eprintln!("{}", String::from_utf8_lossy(&out.stdout).trim());
+        if !out.status.success() {
+            eprintln!("stderr: {}", String::from_utf8_lossy(&out.stderr).trim());
+            panic!("whisper:small failed");
+        }
+    }
 }
