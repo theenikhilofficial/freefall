@@ -430,3 +430,26 @@ Every milestone (`M0`–`M7` / Step 3 Milestones `1`–`10`) must satisfy these 
 | **SmartScreen for unsigned MSI** | Document unsigned status clearly; plan OV/EV or Azure Trusted Signing in M13; ship SHA-256 checksums on releases. |
 | **Yellow capture border** | Show border truthfully whenever capturing; investigate Win11 `IsBorderRequired = false` only as opt-in while preserving visible indicator. |
 | **ARM64** | Core & `windows-rs` support `aarch64-pc-windows-msvc`, but `onnxruntime==1.23.2` / `pywin32` / embeddable Python ARM64 wheel availability must be audited before promising ARM64 builds (defer ARM64 until x64 passes acceptance). |
+
+---
+
+## 10. Cobalt Theme Rules & Theme-Acceptance Gate (M7–M12)
+
+All WindowsFall UI surfaces must draw exclusively from `clients/core/src/theme.rs` + `clients/windows/src/win/theme.rs` (enforced in CI by `clients/windows/tests/theme_guard.rs`). Candidate A (Cobalt): `primary = #1D4ED8` light / `#60A5FA` dark; `done` = primary blue + check glyph (not green); `paused` = calm slate + pause bars (not amber); `confirm` = indigo (`#4338CA` / `#A5B4FC`); `warning` (`#92400E` / `#FBBF24`) **only** for rare safety notices (e.g. elevated UAC warning), never in chrome/tray/companion/icon; `error` = red + `!`. High Contrast (`SPI_GETHIGHCONTRAST` + `GetSysColor`) and Reduce Motion (`SPI_GETCLIENTAREAANIMATION`) are always honoured; zero animation when hidden. Original motif: falling cursor arrow + dot trail (never upstream droplet, never paper plane, never four squares).
+
+Every row below requires real-window screenshots in **Light, Dark, and High-Contrast** via `--shot` or `--self-test` using an isolated temp config (**no Credential Manager writes**) before marking done:
+
+| # | UI Surface | Theme Acceptance Requirement | Milestone | Status |
+|---|---|---|---|---|
+| T1 | **Companion cursor** | Body, trail, ripple, listening rings, thinking shimmer, working flight, paused (slate bars), error shake (`!`), done check (primary blue); distinct shape + colour; static under Reduce Motion. | M7 | **NOT RUN** |
+| T2 | **Draw overlay** | Default ink is Cobalt primary blue; protocol-supplied model colours honoured and clamped via `clamp_draw_color` (`>= 3.0:1`); zero animation when hidden. | M8 | **NOT RUN** |
+| T3 | **Confirmation pill** | Indigo (`confirm`) countdown ring, Cancel, Now, Esc/Return focus ring (`>= 3.0:1`). | M10 | **NOT RUN** |
+| T4 | **Popover** | Ask field, shortcut hint, mode switch, status line, task timeline, Stop button, Settings gear — Cobalt tokens in L/D/HC. | M9 | **NOT RUN** |
+| T5 | **Onboarding** | 6 or 7 steps (per Swift sync decision), provider chips, Demo link, Gate 1 disclosure, dry run first — all `theme` tokens, WCAG AA `>= 4.5:1`. | M9 | **NOT RUN** |
+| T6 | **Settings tabs** | All 7 tabs, real Win32 `EDIT` (`ES_PASSWORD`) inputs styled/framed with focus ring, UAC `warning` notice only where safety-relevant. | M9 | **NOT RUN** |
+| T7 | **History chart** | Blue series + slate gridlines, readable axis labels in L/D/HC (no amber/orange series). | M11 | **NOT RUN** |
+| T8 | **Answer card** | Clean white/navy surface, Cobalt accent border, copy action, `text` / `text_muted` WCAG AA. | M9 | **NOT RUN** |
+| T9 | **Speech bubble** | Type-on transcript/say bubble with Cobalt accent and HC border fallback. | M7/M9 | **NOT RUN** |
+| T10 | **Label pill** | Companion status dot/glyph + text + Stop button; never relies on colour alone. | M7 | **NOT RUN** |
+| T11 | **About box** | Falling-cursor mark, Cobalt theme, verbatim MIT copyright & `"unofficial Windows edition of Freefall by walidboulanouar"` credit. | M9/M13 | **NOT RUN** |
+| T12 | **Update prompt** | Opt-in Cobalt dialog showing SHA-256 / signature verification state, no silent admin install. | M12 | **NOT RUN** |

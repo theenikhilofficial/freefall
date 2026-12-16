@@ -61,3 +61,24 @@ Status legend: **done** (built & verified on Windows), **partial** (some core/ba
 5. **0–1000 grid scaling / clipping / same-pixel check:** Performed in Python `src/freefall/draw.py:495-535` (`to_frame`), **not** in Swift `DrawGeometry.swift` (which receives frame pixels).
 6. **Provider list:** Swift `BrainLaunch.swift:42-59` lists **8 providers**; upstream `README.md` additionally lists `lmstudio`, `vllm`, `openai-compatible`, and `nemotron` decider (`v0.2.0`).
 7. **On-device ONNX STT on Windows:** `pyproject.toml:83-87` gates `local-stt` (`onnx-asr==0.13.0`, `onnxruntime==1.23.2`, `numpy==2.5.5`, `flatbuffers==26.12.11`) to Python 3.12–3.13; upstream `v0.2.0` `scripts/brain-lock-windows.txt` does **not** include those packages yet, and Windows ARM64 wheel availability is unverified.
+
+---
+
+## Theme Acceptance Checklist (Cobalt Blue & White — Real Screenshots in Light, Dark, High-Contrast)
+
+> Every row must be verified with real-window screenshots in **Light**, **Dark**, and **Windows High-Contrast** (`--shot` / `--self-test` with an isolated temp config, **no Credential Manager writes**) and must pass `clients/windows/tests/theme_guard.rs` before being marked `PASS`.
+
+| # | Surface | Status | Milestone | Verification Requirement (L / D / HC + `--shot`/`--self-test`) |
+|---|---|---|---|---|
+| T1 | Companion cursor (body, trail, ripple, listening rings, thinking shimmer, working flight, paused, error shake, done check) | **NOT RUN** | M7 | Original falling-cursor + trail motif; Cobalt blues, slate pause bars, red `!`, primary-blue check (`done`); Reduce Motion & hidden stop checked. |
+| T2 | Draw overlay (default ink blue; model protocol colours clamped to readable contrast) | **NOT RUN** | M8 | Default ink = `Palette::primary`; model colours pass `clamp_draw_color >= 3.0:1`; `WDA_EXCLUDEFROMCAPTURE`. |
+| T3 | Confirmation pill (indigo countdown ring, Cancel, Now) | **NOT RUN** | M10 | Indigo `confirm` accent distinct from routine action blue; Cancel/Now focus ring `>= 3.0:1`. |
+| T4 | Popover | **NOT RUN** | M9 | Ask box, shortcut hint, mode switch, timeline, Stop, Settings gear — zero literals outside theme. |
+| T5 | Onboarding (6 or 7 steps as Swift source decides) | **NOT RUN** | M9 | Mandatory Gate 1 consent + dry run first; WCAG AA `>= 4.5:1` verified in L/D/HC. |
+| T6 | Settings tabs | **NOT RUN** | M9 | All tabs + Win32 `EDIT` (`ES_PASSWORD`); `warning` amber strictly limited to safety notices (e.g. UAC). |
+| T7 | History chart | **NOT RUN** | M11 | Cobalt series + slate axes, legible in L/D/HC. |
+| T8 | Answer card | **NOT RUN** | M9 | Surface/raised/border tokens, copy button, WCAG AA text pairs. |
+| T9 | Speech bubble | **NOT RUN** | M7/M9 | Transcript & say bubbles legible in L/D/HC, Reduce Motion skips type-on animation. |
+| T10 | Label pill | **NOT RUN** | M7 | State glyph + word + Stop button; never relies on colour alone. |
+| T11 | About box | **NOT RUN** | M9/M13 | Falling-cursor mark, MIT copyright, upstream credit (`walidboulanouar`). |
+| T12 | Update prompt | **NOT RUN** | M12 | Cobalt opt-in dialog showing hash/signature verification result, no silent admin install. |
