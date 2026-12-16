@@ -98,6 +98,35 @@ pub fn default_log_path() -> Result<PathBuf, String> {
     Ok(dir.join("brain.log"))
 }
 
+/// Write a redacted startup or crash message to `%LOCALAPPDATA%\WindowsFall\brain.log`
+/// (creating the protected user-only directory if needed) and return that path.
+pub fn write_startup_error_to(path: &std::path::Path, msg: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        storage::ensure_private_dir(parent)?;
+    }
+    let rot = LogRotator::new(path.to_path_buf());
+    rot.write_line(msg, &[], SystemTime::now())
+}
+
+pub fn write_startup_error(msg: &str) -> Option<PathBuf> {
+    let dir = storage::data_dir().ok()?;
+    let path = dir.join("brain.log");
+    let _ = write_startup_error_to(&path, msg);
+    Some(path)
+}
+
+/// Fail fast before opening hooks/tray when neither bundled Python nor `.venv` exists.
+pub fn check_python_present(brain_url: &str, provider: &str, model: &str) -> Result<PythonLaunch, String> {
+    let (host, port) = loopback_host_port(brain_url)?;
+    let spec = brain_spec(provider, model);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    discover_python(&exe_dir, &cwd, &host, port, &spec, &|p| p.exists())
+}
+
 /// Configuration for launching and supervising the local Python brain.
 #[derive(Debug, Clone)]
 pub struct BrainConfig {
@@ -534,6 +563,28 @@ mod tests {
             }
             let _ = CloseHandle(snap);
         }
+    }
+
+    #[test]
+    fn missing_python_logs_redacted_error_to_file() {
+        let dir = std::env::temp_dir().join(format!("windowsfall-errlog-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = dir.join("brain.log");
+        let missing = discover_python(
+            &dir.join("no-exe"),
+            &dir.join("no-cwd"),
+            "127.0.0.1",
+            8765,
+            "fake:demo",
+            &|_| false,
+        )
+        .unwrap_err();
+        write_startup_error_to(&log, &format!("{missing} key=sk-secret1234567890")).unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("could not find its bundled Python brain"));
+        assert!(!text.contains("sk-secret1234567890"));
+        assert!(text.contains("[redacted]"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

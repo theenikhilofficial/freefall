@@ -55,10 +55,12 @@ pub fn disclosure(a: &Args) -> String {
 }
 
 /// GUI-subsystem entry point for `windowsfall.exe`: launching with no
-/// arguments starts the tray icon + local brain (no console window).
+/// arguments starts the tray icon + local brain (no console window), showing a
+/// plain `MessageBox` and writing details to `%LOCALAPPDATA%\WindowsFall\brain.log`
+/// if startup fails.
 pub fn main_gui() -> i32 {
     if std::env::args().len() <= 1 {
-        return run_tray_cli(&[]);
+        return run_tray_cli_inner(&[], true);
     }
     main()
 }
@@ -348,7 +350,37 @@ fn run_audio_cli(_: &[String]) -> i32 {
 }
 
 #[cfg(windows)]
+fn gui_error(msg: &str, show_popup: bool) {
+    let redacted = freefall_client_core::secrets::redact(msg, &[]);
+    eprintln!("{redacted}");
+    let log_path = win::brain::write_startup_error(&redacted);
+    if !show_popup {
+        return;
+    }
+    let body = match log_path {
+        Some(p) => format!("{redacted}\n\nLog file:\n{}", p.display()),
+        None => redacted,
+    };
+    let wtitle = windows::core::w!("WindowsFall");
+    let wbody = windows::core::HSTRING::from(body);
+    // SAFETY: displays a plain modal OK dialog on startup failure in GUI mode.
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+            None,
+            &wbody,
+            wtitle,
+            windows::Win32::UI::WindowsAndMessaging::MB_OK | windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(windows)]
 fn run_tray_cli(args: &[String]) -> i32 {
+    run_tray_cli_inner(args, false)
+}
+
+#[cfg(windows)]
+fn run_tray_cli_inner(args: &[String], show_popup: bool) -> i32 {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
@@ -359,32 +391,32 @@ fn run_tray_cli(args: &[String]) -> i32 {
     let _single = match win::tray::SingleInstance::acquire() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("{e}");
+            gui_error(&e, show_popup);
             return 1;
         }
     };
     let dir = match win::storage::data_dir() {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("{e}");
+            gui_error(&e, show_popup);
             return 1;
         }
     };
     if let Err(e) = win::storage::ensure_private_dir(&dir) {
-        eprintln!("{e}");
+        gui_error(&e, show_popup);
         return 1;
     }
     let mut settings = match Settings::load(&dir.join("settings.json")) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("{e}");
+            gui_error(&e, show_popup);
             return 1;
         }
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let Some(val) = it.next() else {
-            eprintln!("{flag} needs a value");
+            gui_error(&format!("{flag} needs a value"), show_popup);
             return 2;
         };
         match flag.as_str() {
@@ -392,14 +424,19 @@ fn run_tray_cli(args: &[String]) -> i32 {
             "--provider" => settings.provider = val.clone(),
             "--model" => settings.model = val.clone(),
             other => {
-                eprintln!("unknown tray argument: {other}");
+                gui_error(&format!("unknown tray argument: {other}"), show_popup);
                 return 2;
             }
         }
     }
     if let Err(e) = settings.validate() {
-        eprintln!("{e}");
+        gui_error(&e, show_popup);
         return 2;
+    }
+
+    if let Err(e) = win::brain::check_python_present(&settings.brain_url, &settings.provider, &settings.model) {
+        gui_error(&e, show_popup);
+        return 1;
     }
 
     let mut brain_cfg = match win::brain::BrainConfig::new(
@@ -409,7 +446,7 @@ fn run_tray_cli(args: &[String]) -> i32 {
     ) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("{e}");
+            gui_error(&e, show_popup);
             return 1;
         }
     };
@@ -419,7 +456,7 @@ fn run_tray_cli(args: &[String]) -> i32 {
     let requested_ptt = match freefall_client_core::ptt::PttBinding::parse(&settings.ptt_shortcut) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("invalid ptt_shortcut: {e}");
+            gui_error(&format!("invalid ptt_shortcut: {e}"), show_popup);
             return 2;
         }
     };
@@ -433,7 +470,7 @@ fn run_tray_cli(args: &[String]) -> i32 {
     let monitor = match win::monitor::Monitor::start_with_ptt(effective_ptt) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("{e}");
+            gui_error(&e, show_popup);
             return 1;
         }
     };
@@ -476,7 +513,7 @@ fn run_tray_cli(args: &[String]) -> i32 {
     let tray = match win::tray::TrayHandle::start(TrayState::Idle, "starting brain".into(), on_stop, on_quit) {
         Ok(t) => Arc::new(t),
         Err(e) => {
-            eprintln!("{e}");
+            gui_error(&e, show_popup);
             return 1;
         }
     };
@@ -501,6 +538,7 @@ fn run_tray_cli(args: &[String]) -> i32 {
                 tray_status.set_state(TrayState::Idle, msg);
             }
             win::brain::SupervisorStatus::Error(msg) => {
+                let _ = win::brain::write_startup_error(&msg);
                 if let Ok(mut g) = detail_status.lock() {
                     *g = msg.clone();
                 }
