@@ -353,6 +353,59 @@ pub struct LogRotator {
     max_age_secs: u64,
 }
 
+/// Maximum bytes retained for a single child-process stdout/stderr line.
+pub const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
+const TRUNCATED_SUFFIX: &str = " ...[truncated]";
+
+/// Read one line from `reader`, retaining at most `max_bytes` bytes (excluding
+/// line ending). Any remaining bytes up to `\n` or EOF are drained and
+/// discarded without allocating so a runaway child line cannot exhaust memory.
+pub fn read_bounded_line<R: std::io::BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<Option<String>> {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut saw_any = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        saw_any = true;
+        let nl = buf.iter().position(|&b| b == b'\n');
+        let slice = match nl {
+            Some(pos) => &buf[..pos],
+            None => buf,
+        };
+        if !truncated {
+            let room = max_bytes.saturating_sub(kept.len());
+            if slice.len() <= room {
+                kept.extend_from_slice(slice);
+            } else {
+                kept.extend_from_slice(&slice[..room]);
+                truncated = true;
+            }
+        }
+        let consume = match nl {
+            Some(pos) => pos + 1,
+            None => buf.len(),
+        };
+        reader.consume(consume);
+        if nl.is_some() {
+            break;
+        }
+    }
+    if !saw_any {
+        return Ok(None);
+    }
+    if kept.last() == Some(&b'\r') {
+        kept.pop();
+    }
+    let mut line = String::from_utf8_lossy(&kept).into_owned();
+    if truncated {
+        line.push_str(TRUNCATED_SUFFIX);
+    }
+    Ok(Some(line))
+}
+
 impl LogRotator {
     pub fn new(path: PathBuf) -> Self {
         Self::with_limits(path, MAX_LOG_BYTES, MAX_LOG_FILES, MAX_LOG_AGE_SECS)
@@ -713,5 +766,17 @@ mod tests {
         assert!(tip.chars().count() <= MAX_TOOLTIP_CHARS);
         assert!(!tip.contains("sk-1234567890"));
         assert!(tip.contains("Acting"));
+    }
+
+    #[test]
+    fn read_bounded_line_truncates_huge_lines_and_keeps_following_line() {
+        let mut data = "a".repeat(64);
+        data.push_str("\r\nnext-line\n");
+        let mut reader = std::io::BufReader::new(data.as_bytes());
+        let first = read_bounded_line(&mut reader, 16).unwrap().unwrap();
+        assert_eq!(first, format!("{} ...[truncated]", "a".repeat(16)));
+        let second = read_bounded_line(&mut reader, 16).unwrap().unwrap();
+        assert_eq!(second, "next-line");
+        assert!(read_bounded_line(&mut reader, 16).unwrap().is_none());
     }
 }

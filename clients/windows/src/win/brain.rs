@@ -2,7 +2,7 @@
 //! loopback startup polling, stdin exit-with-app pipe, Credential Manager env
 //! injection (`KNOWN_KEY_NAMES` only), and redacted rotating `brain.log`.
 
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::net::{SocketAddr, TcpStream};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
@@ -14,8 +14,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use freefall_client_core::brain::{
-    LogRotator, PythonLaunch, RestartAction, RestartPolicy, STARTUP_TIMEOUT, brain_spec, discover_python,
-    explain_startup_failure, loopback_host_port,
+    LogRotator, MAX_LOG_LINE_BYTES, PythonLaunch, RestartAction, RestartPolicy, STARTUP_TIMEOUT, brain_spec,
+    discover_python, explain_startup_failure, loopback_host_port, read_bounded_line,
 };
 use freefall_client_core::secrets::{KNOWN_KEY_NAMES, KeyStore, SecretValue, child_environment, zero_string};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -259,18 +259,27 @@ impl BrainManager {
         let secret_list = Arc::new(Mutex::new(secret_copies));
         let mut readers = Vec::new();
         if let Some(stdout) = child.stdout.take() {
-            readers.push(spawn_log_reader(
-                stdout,
-                Arc::clone(&self.rotator),
-                Arc::clone(&secret_list),
-            ));
+            match spawn_log_reader(stdout, Arc::clone(&self.rotator), Arc::clone(&secret_list)) {
+                Ok(h) => readers.push(h),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e);
+                }
+            }
         }
         if let Some(stderr) = child.stderr.take() {
-            readers.push(spawn_log_reader(
-                stderr,
-                Arc::clone(&self.rotator),
-                Arc::clone(&secret_list),
-            ));
+            match spawn_log_reader(stderr, Arc::clone(&self.rotator), Arc::clone(&secret_list)) {
+                Ok(h) => readers.push(h),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    for h in readers {
+                        let _ = h.join();
+                    }
+                    return Err(e);
+                }
+            }
         }
         let stdin = child.stdin.take();
         let pid = child.id();
@@ -320,17 +329,18 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
     reader: R,
     rotator: Arc<LogRotator>,
     secret_list: Arc<Mutex<Vec<String>>>,
-) -> JoinHandle<()> {
+) -> Result<JoinHandle<()>, String> {
     std::thread::Builder::new()
         .name("windowsfall-brain-log".into())
         .spawn(move || {
-            for line in BufReader::new(reader).lines().map_while(Result::ok) {
+            let mut br = BufReader::new(reader);
+            while let Ok(Some(line)) = read_bounded_line(&mut br, MAX_LOG_LINE_BYTES) {
                 let owned: Vec<String> = secret_list.lock().map(|v| v.clone()).unwrap_or_default();
                 let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
                 let _ = rotator.write_line(&line, &refs, SystemTime::now());
             }
         })
-        .expect("spawn brain log reader")
+        .map_err(|e| format!("failed to spawn brain log reader: {e}"))
 }
 
 /// Runs `BrainManager` on a background thread with `RestartPolicy`, updating
@@ -348,7 +358,14 @@ impl BrainSupervisor {
     ) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_flag);
-        let join = std::thread::Builder::new()
+        let status_cb = Arc::new(Mutex::new(on_status));
+        let status_bg = Arc::clone(&status_cb);
+        fn emit_status<F: Fn(SupervisorStatus)>(cb: &Mutex<F>, st: SupervisorStatus) {
+            if let Ok(f) = cb.lock() {
+                f(st);
+            }
+        }
+        let spawned = std::thread::Builder::new()
             .name("windowsfall-brain-sup".into())
             .spawn(move || {
                 let mut mgr = BrainManager::new(cfg);
@@ -362,13 +379,16 @@ impl BrainSupervisor {
                     match mgr.start_once(store.as_ref(), &stop_bg) {
                         Ok(StartOutcome::Stopped) => return,
                         Ok(StartOutcome::ExternalAlreadyRunning { host, port }) => {
-                            on_status(SupervisorStatus::ExternalRunning(format!(
-                                "Port {port} on {host} is already in use; leaving it running"
-                            )));
+                            emit_status(
+                                &status_bg,
+                                SupervisorStatus::ExternalRunning(format!(
+                                    "Port {port} on {host} is already in use; leaving it running"
+                                )),
+                            );
                             return;
                         }
                         Ok(StartOutcome::Started { pid, port }) => {
-                            on_status(SupervisorStatus::Running { pid, port });
+                            emit_status(&status_bg, SupervisorStatus::Running { pid, port });
                             while mgr.is_child_alive() {
                                 if stop_bg.load(Ordering::SeqCst) {
                                     mgr.stop();
@@ -381,7 +401,7 @@ impl BrainSupervisor {
                             let _ = mgr
                                 .rotator
                                 .write_line(&format!("brain start error: {e}"), &[], SystemTime::now());
-                            on_status(SupervisorStatus::Error(e));
+                            emit_status(&status_bg, SupervisorStatus::Error(e));
                         }
                     }
                     if stop_bg.load(Ordering::SeqCst) {
@@ -396,7 +416,7 @@ impl BrainSupervisor {
                         / 1000.0;
                     match policy.on_exit(started_at.elapsed(), jitter_unit) {
                         RestartAction::GiveUp(msg) => {
-                            on_status(SupervisorStatus::Error(msg));
+                            emit_status(&status_bg, SupervisorStatus::Error(msg));
                             return;
                         }
                         RestartAction::Wait(delay) => {
@@ -411,12 +431,18 @@ impl BrainSupervisor {
                         }
                     }
                 }
-            })
-            .expect("spawn brain supervisor");
-        BrainSupervisor {
-            stop_flag,
-            join: Some(join),
-        }
+            });
+        let join = match spawned {
+            Ok(j) => Some(j),
+            Err(e) => {
+                emit_status(
+                    &status_cb,
+                    SupervisorStatus::Error(format!("failed to spawn brain supervisor: {e}")),
+                );
+                None
+            }
+        };
+        BrainSupervisor { stop_flag, join }
     }
 
     pub fn stop(&mut self) {

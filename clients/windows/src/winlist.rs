@@ -8,6 +8,20 @@
 
 use freefall_client_core::privacy::{TargetBinding, WindowInfo};
 
+/// Hard caps for `EnumWindows` and `EnumChildWindows` collection.
+pub const MAX_TOP_LEVEL_WINDOWS: usize = 4_096;
+pub const MAX_CHILD_WINDOWS: usize = 1_024;
+
+/// Push `item` into `out` if below `cap`; returns `false` once `cap` is reached
+/// so the Win32 enumeration callback can stop early.
+pub fn push_capped<T>(out: &mut Vec<T>, item: T, cap: usize) -> bool {
+    if out.len() >= cap {
+        return false;
+    }
+    out.push(item);
+    out.len() < cap
+}
+
 /// A FILETIME (100 ns ticks since 1601) as one number: the process creation
 /// time that pins a pid to one process instance.
 pub fn filetime(low: u32, high: u32) -> u64 {
@@ -341,5 +355,14 @@ mod tests {
         };
         assert_eq!(find_target(&list, "notepad", &image).unwrap(), a);
         assert!(find_target(&list, "word", &image).is_err());
+    }
+
+    #[test]
+    fn push_capped_stops_at_limit() {
+        let mut out = Vec::new();
+        assert!(push_capped(&mut out, 1, 2));
+        assert!(!push_capped(&mut out, 2, 2));
+        assert!(!push_capped(&mut out, 3, 2));
+        assert_eq!(out, vec![1, 2]);
     }
 }

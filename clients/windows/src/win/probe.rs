@@ -92,22 +92,31 @@ pub fn pid_of(h: HWND) -> u32 {
     pid
 }
 
-unsafe extern "system" fn collect(h: HWND, lparam: LPARAM) -> BOOL {
-    // SAFETY: lparam is the &mut Vec<HWND> passed to EnumWindows or
-    // EnumChildWindows below, alive for the call.
-    let out = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
-    out.push(h);
-    BOOL(1)
+struct Collector {
+    items: Vec<HWND>,
+    cap: usize,
 }
 
-/// Every top-level window, topmost first.
+unsafe extern "system" fn collect(h: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: lparam is the &mut Collector passed to EnumWindows or
+    // EnumChildWindows below, alive for the call.
+    let out = unsafe { &mut *(lparam.0 as *mut Collector) };
+    BOOL::from(winlist::push_capped(&mut out.items, h, out.cap))
+}
+
+/// Every top-level window, topmost first (capped at `MAX_TOP_LEVEL_WINDOWS`).
 pub fn raw_windows() -> Vec<RawWindow> {
-    let mut hwnds: Vec<HWND> = Vec::new();
-    // SAFETY: the callback only pushes into `hwnds`, which outlives the call.
-    if unsafe { EnumWindows(Some(collect), LPARAM(&mut hwnds as *mut Vec<HWND> as isize)) }.is_err() {
+    let mut out = Collector {
+        items: Vec::new(),
+        cap: winlist::MAX_TOP_LEVEL_WINDOWS,
+    };
+    // SAFETY: the callback only pushes into `out`, which outlives the call.
+    let res = unsafe { EnumWindows(Some(collect), LPARAM(&mut out as *mut Collector as isize)) };
+    // EnumWindows reports Err when the callback returns FALSE to stop early at the cap.
+    if res.is_err() && out.items.len() < out.cap {
         return Vec::new();
     }
-    hwnds.into_iter().map(raw_window).collect()
+    out.items.into_iter().map(raw_window).collect()
 }
 
 fn class_name(h: HWND) -> String {
@@ -123,10 +132,13 @@ fn hosted(h: HWND, class: &str) -> Vec<(String, u32, isize)> {
     if class != winlist::FRAME_HOST_CLASS {
         return Vec::new();
     }
-    let mut children: Vec<HWND> = Vec::new();
-    // SAFETY: the callback only pushes into `children`, which outlives the call.
-    let _ = unsafe { EnumChildWindows(Some(h), Some(collect), LPARAM(&mut children as *mut Vec<HWND> as isize)) };
-    children
+    let mut out = Collector {
+        items: Vec::new(),
+        cap: winlist::MAX_CHILD_WINDOWS,
+    };
+    // SAFETY: the callback only pushes into `out`, which outlives the call.
+    let _ = unsafe { EnumChildWindows(Some(h), Some(collect), LPARAM(&mut out as *mut Collector as isize)) };
+    out.items
         .into_iter()
         .map(|c| (class_name(c), pid_of(c), c.0 as isize))
         .collect()
