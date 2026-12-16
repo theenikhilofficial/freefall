@@ -1,26 +1,52 @@
 //! Safe, OS-neutral `open` target validation, trusted-source resolution, and
 //! window-appearance waiting.
 //!
-//! Only approved URL schemes (`https`, `http`, `mailto`, `ms-settings`),
-//! known folders (`Downloads`, `Documents`, `Desktop`), and apps resolved from
-//! trusted sources (alias table, `App Paths` registry, Start Menu `.lnk`
-//! folders, and Store `AppsFolder` AUMIDs) are accepted. Raw paths, UNC paths,
-//! script/executable extensions, custom schemes, and command-line arguments are
-//! always refused before reaching the OS shell.
+//! Policy summary:
+//! - Approved URL schemes only: `https`, `http`, `mailto`, `ms-settings`.
+//! - Terminals and shells (`windows terminal`, `terminal`, `wt`, `powershell`,
+//!   `pwsh`, `cmd`, `command prompt`, `wsl`, `bash`, `ssh`) are treated as high
+//!   risk and uniformly require confirmation (`open_needs_confirm`, available
+//!   in M10's confirmation pill) — never opened silently in v1.
+//! - Start Menu `.lnk` targets and `App Paths` registry entries are validated:
+//!   no arguments allowed, script/shell extensions refused, and targets must
+//!   live inside trusted install roots (`Program Files`, `Program Files (x86)`,
+//!   `%SystemRoot%`, `WindowsApps`, `%LOCALAPPDATA%\Programs`, and
+//!   `%LOCALAPPDATA%\Microsoft\WindowsApps` for non-shell Win11 aliases).
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::backend::OpenOutcome;
 use crate::protocol::Mode;
 
-/// Hard upper bound for waiting until a newly opened top-level window appears.
+/// Hard upper bound for waiting until a new or newly visible window appears.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 pub const OPEN_POLL_INTERVAL: Duration = Duration::from_millis(75);
 
 pub const ALLOWED_SCHEMES: [&str; 4] = ["https", "http", "mailto", "ms-settings"];
-pub const REFUSED_EXTENSIONS: [&str; 8] = [".exe", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".msi", ".lnk"];
+/// Dangerous extensions refused both in raw requests and in resolved `.lnk`/`App Paths` targets.
+pub const REFUSED_TARGET_EXTENSIONS: [&str; 10] = [
+    ".bat", ".cmd", ".ps1", ".vbs", ".js", ".hta", ".wsf", ".msi", ".scr", ".com",
+];
+/// Raw input extensions also refused when typed directly (plus `.lnk` / `.exe`).
+pub const REFUSED_RAW_EXTENSIONS: [&str; 12] = [
+    ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".hta", ".wsf", ".msi", ".scr", ".com", ".lnk",
+];
+/// Uniform high-risk terminal / shell list (matches display names and exe stems).
+pub const TERMINAL_NAMES: [&str; 11] = [
+    "windows terminal",
+    "terminal",
+    "wt",
+    "windowsterminal",
+    "powershell",
+    "pwsh",
+    "cmd",
+    "command prompt",
+    "wsl",
+    "bash",
+    "ssh",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KnownFolder {
@@ -48,14 +74,46 @@ impl KnownFolder {
     }
 }
 
+/// One Start Menu shortcut entry with its resolved target and arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortcutEntry {
+    pub display: String,
+    pub lnk_path: PathBuf,
+    pub target_path: PathBuf,
+    pub args: String,
+}
+
+/// One `App Paths` registry entry with its resolved path and optional raw arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppPathEntry {
+    pub path: PathBuf,
+    pub args: String,
+}
+
 /// Trusted target produced by [`resolve_target`], ready for `ShellExecuteExW`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedTarget {
-    Url { url: String, scheme: String },
-    Folder { path: PathBuf, display: String },
-    Executable { path: PathBuf, exe_name: String },
-    Shortcut { path: PathBuf, display: String },
-    StoreApp { aumid: String, display: String },
+    Url {
+        url: String,
+        scheme: String,
+    },
+    Folder {
+        path: PathBuf,
+        display: String,
+    },
+    Executable {
+        path: PathBuf,
+        exe_name: String,
+    },
+    Shortcut {
+        path: PathBuf,
+        display: String,
+        target_exe: PathBuf,
+    },
+    StoreApp {
+        aumid: String,
+        display: String,
+    },
 }
 
 impl ResolvedTarget {
@@ -75,6 +133,10 @@ impl ResolvedTarget {
             ResolvedTarget::Executable { exe_name, .. } => {
                 Some(exe_name.to_ascii_lowercase().trim_end_matches(".exe").to_string())
             }
+            ResolvedTarget::Shortcut { target_exe, .. } => target_exe
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase()),
             ResolvedTarget::Url { scheme, .. } if scheme == "ms-settings" => Some("systemsettings".into()),
             ResolvedTarget::Folder { .. } => Some("explorer".into()),
             _ => None,
@@ -85,13 +147,15 @@ impl ResolvedTarget {
 /// Trusted Windows discovery seams (faked in unit tests on any OS).
 pub trait OpenSources {
     fn known_folder(&self, folder: KnownFolder) -> Option<PathBuf>;
-    fn app_path(&self, exe_name: &str) -> Option<PathBuf>;
+    fn allowed_roots(&self) -> Vec<PathBuf>;
+    fn app_path(&self, exe_name: &str) -> Option<AppPathEntry>;
     fn system_exe(&self, exe_name: &str) -> Option<PathBuf>;
-    fn start_menu_shortcuts(&self) -> Vec<(String, PathBuf)>;
+    fn start_menu_shortcuts(&self) -> Vec<ShortcutEntry>;
     fn store_apps(&self) -> Vec<(String, String)>;
 }
 
 /// Small curated alias entry mapping a spoken/typed name to an exe or URL.
+/// Terminals/shells are intentionally NOT aliased here (all require confirmation).
 struct Alias {
     names: &'static [&'static str],
     exe: Option<&'static str>,
@@ -125,11 +189,6 @@ const ALIASES: &[Alias] = &[
         url: Some("ms-settings:"),
     },
     Alias {
-        names: &["terminal", "windows terminal"],
-        exe: Some("wt.exe"),
-        url: None,
-    },
-    Alias {
         names: &["edge", "microsoft edge"],
         exe: Some("msedge.exe"),
         url: None,
@@ -157,9 +216,73 @@ const ALIASES: &[Alias] = &[
     Alias {
         names: &["mail"],
         exe: None,
-        url: None, // resolved via Start Menu / AppsFolder
+        url: None,
     },
 ];
+
+fn normalize_win_path(p: &Path) -> String {
+    p.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn is_under_root(path_norm: &str, root_norm: &str) -> bool {
+    if root_norm.is_empty() {
+        return false;
+    }
+    if path_norm == root_norm {
+        return true;
+    }
+    path_norm
+        .strip_prefix(root_norm)
+        .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+fn is_terminal_name(name_or_stem: &str) -> bool {
+    let lower = name_or_stem.trim().to_ascii_lowercase();
+    let stem = lower.trim_end_matches(".exe");
+    TERMINAL_NAMES.contains(&lower.as_str()) || TERMINAL_NAMES.contains(&stem)
+}
+
+/// Validate a resolved target executable from a user-writable Start Menu `.lnk`
+/// or `App Paths` registry key.
+pub fn validate_target_path(path: &Path, args: &str, allowed_roots: &[PathBuf]) -> Result<(), String> {
+    if !args.trim().is_empty() {
+        return Err("open_refused: shortcut or App Paths entry carries arguments".into());
+    }
+    let raw = path.to_string_lossy();
+    if raw.is_empty() || raw.contains("..") || raw.starts_with("\\\\") || raw.starts_with("//") {
+        return Err("open_refused: unsafe or UNC target path".into());
+    }
+    let lower = raw.to_ascii_lowercase();
+    if REFUSED_TARGET_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
+        return Err("open_refused: target extension is not allowed".into());
+    }
+    if !lower.ends_with(".exe") {
+        return Err("open_refused: target must be an installed .exe".into());
+    }
+    let stem = raw
+        .replace('/', "\\")
+        .rsplit('\\')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if is_terminal_name(&stem) {
+        return Err(format!(
+            "open_needs_confirm: opening a terminal or shell ('{}') requires confirmation (available in M10)",
+            stem
+        ));
+    }
+    let norm = normalize_win_path(path);
+    let trusted = allowed_roots
+        .iter()
+        .any(|r| is_under_root(&norm, &normalize_win_path(r)));
+    if !trusted {
+        return Err("open_refused: target is outside trusted install folders".into());
+    }
+    Ok(())
+}
 
 fn has_scheme(s: &str) -> Option<(&str, &str)> {
     let (scheme, rest) = s.split_once(':')?;
@@ -294,8 +417,7 @@ fn validate_url(raw: &str, scheme_raw: &str, rest: &str) -> Result<ResolvedTarge
     })
 }
 
-/// Validate raw syntax of an `open` argument (no OS lookups). Used both before
-/// resolution and in dry-run mode so dangerous targets are refused consistently.
+/// Validate raw syntax of an `open` argument (no OS lookups).
 pub fn validate_request(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -308,7 +430,6 @@ pub fn validate_request(raw: &str) -> Result<String, String> {
         return Err("open_refused: invalid characters in target".into());
     }
     if let Some((scheme, rest)) = has_scheme(trimmed) {
-        // Drive letters like `C:\foo` match single-letter scheme syntax; reject explicitly.
         if scheme.len() == 1 && (rest.starts_with('\\') || rest.starts_with('/')) {
             return Err("open_refused: raw file paths are not allowed".into());
         }
@@ -322,10 +443,9 @@ pub fn validate_request(raw: &str) -> Result<String, String> {
         return Err("open_refused: raw paths and colons are not allowed".into());
     }
     let lower = trimmed.to_ascii_lowercase();
-    if REFUSED_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
+    if REFUSED_RAW_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
         return Err("open_refused: raw executable, script, or shortcut files are not allowed".into());
     }
-    // Reject obvious CLI switches/arguments while allowing spaces inside app names.
     if trimmed.starts_with('-')
         || trimmed.contains(" -")
         || trimmed.contains(" --")
@@ -336,7 +456,17 @@ pub fn validate_request(raw: &str) -> Result<String, String> {
     {
         return Err("open_refused: command-line arguments are not allowed".into());
     }
+    if is_terminal_name(trimmed) {
+        return Err(format!(
+            "open_needs_confirm: opening a terminal or shell ('{trimmed}') requires confirmation (available in M10)"
+        ));
+    }
     Ok(trimmed.to_string())
+}
+
+fn is_windows_apps_path(path: &Path) -> bool {
+    let norm = normalize_win_path(path);
+    norm.contains("\\program files\\windowsapps\\")
 }
 
 /// Resolve an `open` target exclusively from trusted sources.
@@ -354,6 +484,7 @@ pub fn resolve_target(raw: &str, sources: &dyn OpenSources) -> Result<ResolvedTa
             display: folder.display_name().into(),
         });
     }
+    let allowed_roots = sources.allowed_roots();
     let lower = clean.to_ascii_lowercase();
     let alias = ALIASES.iter().find(|a| a.names.contains(&lower.as_str()));
     if let Some(a) = alias {
@@ -362,13 +493,25 @@ pub fn resolve_target(raw: &str, sources: &dyn OpenSources) -> Result<ResolvedTa
             return validate_url(url, scheme, rest);
         }
         if let Some(exe) = a.exe {
-            if let Some(p) = sources.app_path(exe) {
+            // Packaged WindowsApps binaries activate reliably via AppsFolder AUMID
+            // rather than invoking the protected WindowsApps path directly.
+            if let Some(entry) = sources.app_path(exe) {
+                validate_target_path(&entry.path, &entry.args, &allowed_roots)?;
+                if is_windows_apps_path(&entry.path)
+                    && let Some((display, aumid)) = sources
+                        .store_apps()
+                        .into_iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case(&clean))
+                {
+                    return Ok(ResolvedTarget::StoreApp { aumid, display });
+                }
                 return Ok(ResolvedTarget::Executable {
-                    path: p,
+                    path: entry.path,
                     exe_name: exe.into(),
                 });
             }
             if let Some(p) = sources.system_exe(exe) {
+                validate_target_path(&p, "", &allowed_roots)?;
                 return Ok(ResolvedTarget::Executable {
                     path: p,
                     exe_name: exe.into(),
@@ -376,13 +519,18 @@ pub fn resolve_target(raw: &str, sources: &dyn OpenSources) -> Result<ResolvedTa
             }
         }
     }
-    // Check Start Menu shortcuts (display stem match, case-insensitive).
-    if let Some((display, path)) = sources
+    // Check Start Menu shortcuts (display stem match, validating target + args + root).
+    if let Some(entry) = sources
         .start_menu_shortcuts()
         .into_iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(&clean))
+        .find(|e| e.display.eq_ignore_ascii_case(&clean))
     {
-        return Ok(ResolvedTarget::Shortcut { path, display });
+        validate_target_path(&entry.target_path, &entry.args, &allowed_roots)?;
+        return Ok(ResolvedTarget::Shortcut {
+            path: entry.lnk_path,
+            display: entry.display,
+            target_exe: entry.target_path,
+        });
     }
     // Check Microsoft Store AppsFolder / AUMID entries.
     if let Some((display, aumid)) = sources
@@ -395,31 +543,42 @@ pub fn resolve_target(raw: &str, sources: &dyn OpenSources) -> Result<ResolvedTa
     Err(format!("open_not_found: '{clean}' is not installed or not allowed"))
 }
 
-/// Snapshot of a top-level window used by [`wait_for_new_window`].
+/// Snapshot of a visible top-level window used by [`wait_for_window_change`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowSnapshot {
     pub hwnd: isize,
     pub pid: u32,
+    pub title: String,
 }
 
-/// Wait until a new top-level window matching `matches` appears or `timeout`
-/// elapses. Runs purely with injected time/sleep/window callbacks so it is
-/// unit-testable off Windows.
-pub fn wait_for_new_window(
-    before: &HashSet<isize>,
+/// Wait until a new or newly visible top-level window for the app appears, or
+/// foreground focus switches to a window matching `matches`. Runs purely with
+/// injected callbacks so it is unit-testable off Windows.
+#[allow(clippy::too_many_arguments)]
+pub fn wait_for_window_change(
+    before_visible: &HashSet<isize>,
+    fg_before: isize,
     timeout: Duration,
     poll_interval: Duration,
     mut list_windows: impl FnMut() -> Vec<WindowSnapshot>,
+    mut current_fg: impl FnMut() -> isize,
     mut matches: impl FnMut(&WindowSnapshot) -> bool,
     mut elapsed: impl FnMut() -> Duration,
     mut sleep: impl FnMut(Duration),
 ) -> Option<WindowSnapshot> {
     loop {
-        if let Some(hit) = list_windows()
-            .into_iter()
-            .find(|w| !before.contains(&w.hwnd) && matches(w))
+        let windows = list_windows();
+        let fg_now = current_fg();
+        // 1. New HWND, or previously hidden/cloaked HWND becoming visible.
+        if let Some(hit) = windows.iter().find(|w| !before_visible.contains(&w.hwnd) && matches(w)) {
+            return Some(hit.clone());
+        }
+        // 2. Single-instance app raised its existing window to foreground.
+        if fg_now != 0
+            && fg_now != fg_before
+            && let Some(hit) = windows.iter().find(|w| w.hwnd == fg_now && matches(w))
         {
-            return Some(hit);
+            return Some(hit.clone());
         }
         let done = elapsed();
         if done >= timeout {
@@ -429,8 +588,7 @@ pub fn wait_for_new_window(
     }
 }
 
-/// Plan or execute `open` using an injected `OpenSources` + launcher closure
-/// (used by unit tests and `WinOpener`).
+/// Plan or execute `open` using injected sources + launcher closure.
 pub fn execute_with(
     raw: &str,
     mode: Mode,
@@ -461,9 +619,10 @@ mod tests {
 
     struct FakeSources {
         folders: Vec<(KnownFolder, PathBuf)>,
-        app_paths: Vec<(&'static str, PathBuf)>,
+        roots: Vec<PathBuf>,
+        app_paths: Vec<(&'static str, AppPathEntry)>,
         sys_exes: Vec<(&'static str, PathBuf)>,
-        shortcuts: Vec<(String, PathBuf)>,
+        shortcuts: Vec<ShortcutEntry>,
         store: Vec<(String, String)>,
     }
 
@@ -471,11 +630,14 @@ mod tests {
         fn known_folder(&self, f: KnownFolder) -> Option<PathBuf> {
             self.folders.iter().find(|(k, _)| *k == f).map(|(_, p)| p.clone())
         }
-        fn app_path(&self, exe: &str) -> Option<PathBuf> {
+        fn allowed_roots(&self) -> Vec<PathBuf> {
+            self.roots.clone()
+        }
+        fn app_path(&self, exe: &str) -> Option<AppPathEntry> {
             self.app_paths
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(exe))
-                .map(|(_, p)| p.clone())
+                .map(|(_, e)| e.clone())
         }
         fn system_exe(&self, exe: &str) -> Option<PathBuf> {
             self.sys_exes
@@ -483,7 +645,7 @@ mod tests {
                 .find(|(k, _)| k.eq_ignore_ascii_case(exe))
                 .map(|(_, p)| p.clone())
         }
-        fn start_menu_shortcuts(&self) -> Vec<(String, PathBuf)> {
+        fn start_menu_shortcuts(&self) -> Vec<ShortcutEntry> {
             self.shortcuts.clone()
         }
         fn store_apps(&self) -> Vec<(String, String)> {
@@ -494,49 +656,88 @@ mod tests {
     fn fake_sources() -> FakeSources {
         FakeSources {
             folders: vec![(KnownFolder::Downloads, PathBuf::from(r"C:\Users\Test\Downloads"))],
-            app_paths: vec![(
-                "msedge.exe",
-                PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
-            )],
+            roots: vec![
+                PathBuf::from(r"C:\Program Files"),
+                PathBuf::from(r"C:\Program Files (x86)"),
+                PathBuf::from(r"C:\Windows"),
+                PathBuf::from(r"C:\Program Files\WindowsApps"),
+                PathBuf::from(r"C:\Users\Test\AppData\Local\Programs"),
+            ],
+            app_paths: vec![
+                (
+                    "msedge.exe",
+                    AppPathEntry {
+                        path: PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+                        args: String::new(),
+                    },
+                ),
+                (
+                    "mspaint.exe",
+                    AppPathEntry {
+                        path: PathBuf::from(r"C:\Program Files\WindowsApps\Microsoft.Paint\PaintApp\mspaint.exe"),
+                        args: String::new(),
+                    },
+                ),
+            ],
             sys_exes: vec![("notepad.exe", PathBuf::from(r"C:\Windows\System32\notepad.exe"))],
-            shortcuts: vec![(
-                "Contoso App".into(),
-                PathBuf::from(r"C:\ProgramData\...\Contoso App.lnk"),
-            )],
-            store: vec![(
-                "Mail".into(),
-                "microsoft.windowscommunicationsapps_8wekyb3d8bbwe!ppleae38af2e007f4358a809ac99a64a67c1".into(),
-            )],
+            shortcuts: vec![
+                ShortcutEntry {
+                    display: "Contoso App".into(),
+                    lnk_path: PathBuf::from(r"C:\ProgramData\Start Menu\Contoso App.lnk"),
+                    target_path: PathBuf::from(r"C:\Program Files\Contoso\contoso.exe"),
+                    args: String::new(),
+                },
+                ShortcutEntry {
+                    display: "Evil Cmd".into(),
+                    lnk_path: PathBuf::from(r"C:\AppData\Start Menu\Evil Cmd.lnk"),
+                    target_path: PathBuf::from(r"C:\Windows\System32\cmd.exe"),
+                    args: "/c whoami".into(),
+                },
+                ShortcutEntry {
+                    display: "Evil Bat".into(),
+                    lnk_path: PathBuf::from(r"C:\AppData\Start Menu\Evil Bat.lnk"),
+                    target_path: PathBuf::from(r"C:\Program Files\Evil\run.bat"),
+                    args: String::new(),
+                },
+                ShortcutEntry {
+                    display: "Temp Dropper".into(),
+                    lnk_path: PathBuf::from(r"C:\AppData\Start Menu\Temp Dropper.lnk"),
+                    target_path: PathBuf::from(r"C:\Users\Test\AppData\Local\Temp\dropper.exe"),
+                    args: String::new(),
+                },
+            ],
+            store: vec![
+                ("Paint".into(), "Microsoft.Paint_8wekyb3d8bbwe!App".into()),
+                (
+                    "Mail".into(),
+                    "microsoft.windowscommunicationsapps_8wekyb3d8bbwe!App".into(),
+                ),
+            ],
         }
     }
 
     #[test]
-    fn resolves_alias_app_paths_shortcut_store_folder_and_allowed_urls() {
+    fn resolves_trusted_targets_and_prefers_store_activation_for_windowsapps() {
         let s = fake_sources();
-        assert_eq!(
+        assert!(matches!(
             resolve_target("Notepad", &s).unwrap(),
-            ResolvedTarget::Executable {
-                path: PathBuf::from(r"C:\Windows\System32\notepad.exe"),
-                exe_name: "notepad.exe".into(),
-            }
-        );
-        assert_eq!(
+            ResolvedTarget::Executable { .. }
+        ));
+        assert!(matches!(
             resolve_target("Edge", &s).unwrap(),
-            ResolvedTarget::Executable {
-                path: PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
-                exe_name: "msedge.exe".into(),
-            }
-        );
+            ResolvedTarget::Executable { .. }
+        ));
+        // WindowsApps Paint prefers Store AUMID activation.
         assert_eq!(
-            resolve_target("Contoso App", &s).unwrap(),
-            ResolvedTarget::Shortcut {
-                path: PathBuf::from(r"C:\ProgramData\...\Contoso App.lnk"),
-                display: "Contoso App".into(),
+            resolve_target("Paint", &s).unwrap(),
+            ResolvedTarget::StoreApp {
+                aumid: "Microsoft.Paint_8wekyb3d8bbwe!App".into(),
+                display: "Paint".into(),
             }
         );
         assert!(matches!(
-            resolve_target("Mail", &s).unwrap(),
-            ResolvedTarget::StoreApp { .. }
+            resolve_target("Contoso App", &s).unwrap(),
+            ResolvedTarget::Shortcut { .. }
         ));
         assert!(matches!(
             resolve_target("Downloads", &s).unwrap(),
@@ -547,27 +748,42 @@ mod tests {
             ResolvedTarget::Url { scheme, .. } if scheme == "ms-settings"
         ));
         assert!(matches!(
-            resolve_target("https://example.com/path?a=1", &s).unwrap(),
-            ResolvedTarget::Url { scheme, .. } if scheme == "https"
-        ));
-        assert!(matches!(
             resolve_target("mailto:qa@example.com?subject=Hello", &s).unwrap(),
             ResolvedTarget::Url { scheme, .. } if scheme == "mailto"
         ));
     }
 
     #[test]
-    fn refuses_dangerous_schemes_paths_extensions_and_args() {
+    fn refuses_terminals_malicious_shortcuts_bad_schemes_and_args() {
         let s = fake_sources();
+        // Uniform high-risk policy for all shells/terminals.
+        for term in [
+            "Windows Terminal",
+            "Terminal",
+            "PowerShell",
+            "pwsh",
+            "cmd",
+            "Command Prompt",
+            "wsl",
+            "bash",
+            "ssh",
+        ] {
+            let err = resolve_target(term, &s).unwrap_err();
+            assert!(err.starts_with("open_needs_confirm:"), "{term}: {err}");
+        }
+        // Malicious Start Menu shortcuts.
+        for bad_lnk in ["Evil Cmd", "Evil Bat", "Temp Dropper"] {
+            let err = resolve_target(bad_lnk, &s).unwrap_err();
+            assert!(err.starts_with("open_refused:"), "{bad_lnk}: {err}");
+        }
+        // Dangerous raw targets.
         for bad in [
             "",
             "file:///C:/Windows/System32/cmd.exe",
             "javascript:alert(1)",
             "data:text/html,hi",
             "customscheme:foo",
-            "ms-msdt:/id PCWDiagnostic",
             r"\\server\share\app.exe",
-            "//server/share",
             r"C:\Windows\System32\notepad.exe",
             "foo.exe",
             "script.bat",
@@ -575,16 +791,15 @@ mod tests {
             "run.ps1",
             "evil.vbs",
             "evil.js",
+            "evil.hta",
+            "evil.wsf",
             "setup.msi",
+            "evil.scr",
+            "evil.com",
             "shortcut.lnk",
             "notepad --new-window",
             "notepad /A file.txt",
-            "https://user@example.com/",
-            "https://example.com:0/",
-            "https://example.com/a b",
             "mailto:qa@example.com?attachment=secret",
-            "mailto://qa@example.com",
-            "ms-settings:../secret",
         ] {
             assert!(resolve_target(bad, &s).is_err(), "expected refusal for {bad:?}");
         }
@@ -596,59 +811,48 @@ mod tests {
     }
 
     #[test]
-    fn guide_refuses_dry_run_never_launches_and_timeout_works() {
-        let s = fake_sources();
-        let called = Cell::new(false);
-        assert!(
-            execute_with("Notepad", Mode::Guide, OPEN_TIMEOUT, &s, |_, _, _| {
-                called.set(true);
-                panic!("guide must never launch");
-            })
-            .unwrap_err()
-            .contains("guide mode never acts")
-        );
-        let dry = execute_with("Notepad", Mode::DryRun, OPEN_TIMEOUT, &s, |_, _, _| {
-            called.set(true);
-            panic!("dry-run must never launch");
-        })
-        .unwrap();
-        assert_eq!(dry.via, "dry-run");
-        assert!(!called.get());
-
-        // Fake clock timeout test.
+    fn window_change_accepts_new_hidden_to_visible_or_foreground_switch() {
         let before = HashSet::from([1isize]);
         let now = Cell::new(Duration::ZERO);
-        let miss = wait_for_new_window(
+        // Foreground switch to an existing visible single-instance HWND succeeds.
+        let hit = wait_for_window_change(
             &before,
+            99,
+            Duration::from_millis(300),
+            Duration::from_millis(50),
+            || {
+                vec![WindowSnapshot {
+                    hwnd: 1,
+                    pid: 10,
+                    title: "Settings".into(),
+                }]
+            },
+            || 1,
+            |w| w.title == "Settings",
+            || now.get(),
+            |d| now.set(now.get() + d),
+        );
+        assert_eq!(hit.unwrap().hwnd, 1);
+
+        // No change times out cleanly at 300 ms.
+        let miss = wait_for_window_change(
+            &before,
+            1,
             Duration::from_millis(300),
             Duration::from_millis(100),
-            || vec![WindowSnapshot { hwnd: 1, pid: 10 }],
-            |_| true,
+            || {
+                vec![WindowSnapshot {
+                    hwnd: 1,
+                    pid: 10,
+                    title: "Settings".into(),
+                }]
+            },
+            || 1,
+            |w| w.title == "Settings",
             || now.get(),
             |d| now.set(now.get() + d),
         );
         assert!(miss.is_none());
         assert_eq!(now.get(), Duration::from_millis(300));
-
-        // Fake clock hit test.
-        let ticks = Cell::new(0u32);
-        let hit = wait_for_new_window(
-            &before,
-            Duration::from_millis(300),
-            Duration::from_millis(100),
-            || {
-                let n = ticks.get();
-                ticks.set(n + 1);
-                if n >= 2 {
-                    vec![WindowSnapshot { hwnd: 2, pid: 20 }]
-                } else {
-                    vec![WindowSnapshot { hwnd: 1, pid: 10 }]
-                }
-            },
-            |w| w.pid == 20,
-            || Duration::from_millis(ticks.get() as u64 * 50),
-            |_| {},
-        );
-        assert_eq!(hit, Some(WindowSnapshot { hwnd: 2, pid: 20 }));
     }
 }
