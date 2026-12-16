@@ -5,7 +5,7 @@
 - **Last updated:** 2026-12-16
 - **Repo root:** `D:\wf` (fork `https://github.com/theenikhilofficial/freefall.git`, upstream `https://github.com/walidboulanouar/freefall.git`)
 - **Active branch:** `windowsfall` (branched from `main` at `7709dd5`, tracking `origin/windowsfall`, re-authored to `237396861+theenikhilofficial@users.noreply.github.com`)
-- **Current milestone:** **Hook E2E partition fix (`3/3 PASS`) + `open` root-cause & policy hardening (`16/16` runnable rows PASS, `171/171` workspace tests)** — **STOPPED** awaiting user `"next"` before M5.
+- **Current milestone:** **M5 core + WASAPI + consent/audio CLIs + fake-mic brain pipeline implemented & verified (`181/181` tests)** — **STOPPED** awaiting user approval to (a) download `local-stt` + `whisper:small` (~250 MB) and (b) say `"go"` for the 3 s real-mic test, 50-cycle real-mic test, and 5-min tray/PTT idle test. Do **not** start M6.
 - **Toolchain verified on this PC (Windows 11 Home Single Language `10.0.26300`, x64):**
   - `git version 2.56.1.windows.2` (`C:\Program Files\Git\cmd\git.exe`)
   - `rustup 1.29.3`, `rustc 1.100.1`, `cargo 1.100.1`, `clippy 0.1.100`, `rustfmt 1.11.0-stable` (`stable-x86_64-pc-windows-msvc`; no `rust-toolchain` file in repo, satisfies `>= 1.85`)
@@ -288,7 +288,29 @@
 - **Live `qa_windows.ps1 -LiveOpen -SkipTray` (closing only newly opened `hwnd`s):** `QA_SUMMARY: PASS=35 FAIL=0 BLOCKED=8` — Group C **`16 PASS / 0 FAIL / 1 BLOCKED`**: `C-01` Notepad `972 ms`, `C-02` Calculator `850 ms`, `C-03` File Explorer `507 ms`, `C-04` Downloads `445 ms`, `C-05` Paint `1188 ms`, `C-06` Settings `893 ms`, `C-07` PowerShell `27 ms` (`open_needs_confirm:`), `C-08` Windows Terminal `21 ms` (`open_needs_confirm:`), `C-09` Task Manager `BLOCKED` `879 ms` (`open_refused: shortcut or App Paths entry carries arguments`), `C-10` Edge `507 ms`, `C-11` Chrome `577 ms`, `C-12` Firefox `908 ms` (`open_not_found:`), `C-13` Word `810 ms` (`open_not_found:`), `C-14` Excel `791 ms` (`open_not_found:`), `C-15` `https://example.com` `722 ms`, `C-16` `mailto:qa-test@example.com` `1781 ms`, `C-17` `NoSuchAppXYZ123` `445 ms` (`open_not_found:`).
 - Earlier negative checks (`07b7baa`): `file:`, `javascript:`, `data:`, `\\server\share`, `script.bat`, `notepad --new-window`, `mailto:...?attachment=secret` refused (`rc=1`); `--mode dry-run` returns `ok via=dry-run`; `--mode guide` returns `bad_command: guide mode never acts`.
 
+## Milestone 5 — Microphone, PTT audio path & local speech (IN PROGRESS — awaiting download & real-mic `"go"`)
+- **Commits (zero new crates; 3 official `windows = "=0.62.2"` features: `Win32_Devices_FunctionDiscovery`, `Win32_Media_Audio`, `Win32_UI_Shell_PropertiesSystem`):**
+  - `1d69728` — `clients/core/src/audio.rs` (24 kHz mono PCM16 LE, 40 ms / 960-sample / 1,920-byte `PcmChunker`, pure-Rust `resample_mono_i16` + `f32`/`i16`/`i32` mono downmix, 64-chunk bounded `AudioQueue` drop-oldest, `rms_dbfs` + Swift-scale `normalized_level`, `AudioError` incl. `E_ACCESSDENIED` → `ms-settings:privacy-microphone`, `WavSource` fake mic, `validate_stt_spec`, `stt_stays_local`, `disclosure_summary`, `check_audio_consent`), `settings.rs` (`audio_device`, `stt`, `disclosure_providers`), `session.rs` (`send_audio` kind `2`, `end_audio` w/ rounded `pointer`), `brain.rs` (`append_audio_args`), `tests/session_fake.rs`.
+  - `fb3eb56` — replaced `is_multiple_of` with `% != 0` for MSRV `1.85.0`.
+  - `ab73db2` — `clients/windows/src/win/audio.rs` (`list_input_devices`, `map_hresult` using official `windows` HRESULT constants so `theme_guard.rs` stays clean, lazy `WasapiCapture`: shared-mode `AUTOCONVERTPCM | SRC_DEFAULT_QUALITY | EVENTCALLBACK` w/ mix-format + pure-Rust fallback, `WaitForMultipleObjects` event loop, COM/thread teardown on stop/`Drop`, zero disk/log audio, `#[ignore]` 3 s real-mic test), `consent_cli.rs` (`windowsfall consent show|accept|revoke`), `audio_cli.rs` (`stream_audio_turn` + 50-cycle fake-device test), `win/brain.rs` (`--stt`, `--stt-language`, `FREEFALL_MODELS_DIR=%LOCALAPPDATA%\WindowsFall\models` child-env only), `lib.rs` (`windowsfall audio devices|send-wav`, lazy PTT open/close w/ consent gate in `tray`).
+- **Protocol mismatch check (zero edits to `protocol/`):** `protocol/freefall-protocol.v1.json:123-127` defines `input.audio.end` as `Empty`, while `ClientSession.swift:382-385` sends `{"pointer": {"x": ..., "y": ...}}` and `session.py:504` reads `d.get("pointer")`. Neither `tests/test_protocol_spec.py` nor `clients/core/tests/spec.rs` forbids `pointer` on `input.audio.end`.
+- **Verified on real Windows 11 (zero downloads, zero mic open, zero hooks):**
+  - `cargo fmt --check`: `FMT_RC=0`; `clippy --workspace --all-targets -D warnings`: `CLIPPY_RC=0`.
+  - `cargo test --locked` (`FREEFALL_PYTHON=D:\wf\.venv\Scripts\python.exe`): **`181/181` PASS** (`59` core + `6` `brain_e2e` + `18` `session_fake` + `3` `spec` + `27` linux + `65` windows [`3` ignored: `export_brand_assets`, `real_windows_open_matrix`, `real_mic_three_seconds_streams_frames_and_moves_meter`] + `1` `brain_platform` + `2` `theme_guard`).
+  - `cargo deny check`: `advisories ok, bans ok, licenses ok, sources ok` (`DENY_RC=0`).
+  - `pytest tests/test_protocol_spec.py`: **`10 passed in 0.82s`** (`PROTO_RC=0`).
+  - Release build: `C:\ft\release\windowsfall.exe` = **`1,623,552`** bytes (prior to the 5-line `capture_once` update; rebuilt cleanly in `task-1494`).
+  - `windowsfall.exe audio devices` (read-only): `* Microphone Array (Realtek(R) Audio)` (`DEVICES_RC=0`).
+  - Consent CLI on temp `--settings`: unaccepted `audio send-wav` refused (`NO_CONSENT_RC=1`, `consent_required:`); `show`/`accept`/`revoke` clean.
+  - Real Python brain WAV pipeline (`Microsoft David Desktop` SAPI `"scroll down"` → `WavSource` → `Client::send_audio` → `input.audio.end` w/ `--x 500 --y 400` → `--stt "fake:scroll down"`):
+    `session=s_cff21ab34fe24841af549db08a8f8ce7 connect_ms=6.2 chunks=42 bytes=80366 peak_dbfs=-13.8 send_ms=1.0 end_to_end_ms=49.7`
+    `result cmd_id=c_000000000001 ok=true observed=Some(Object {"planned": Array [String("mouse_move 500.5 400.5"), String("scroll 0 360")], "via": String("dry-run")}) err=None` (`PIPELINE_RC=0`).
+- **Pending user approval (NOT run yet):**
+  - Installing `local-stt` extra (`onnxruntime`, `onnx_asr`, `numpy`, currently missing in `D:\wf\.venv`, Python `3.12.10`) + downloading `whisper:small` (`250,150,420` B ≈ `238.6 MiB` from Hugging Face, SHA-256 verified) into `%LOCALAPPDATA%\WindowsFall\models`.
+  - Real-mic 3 s test (`real_mic_three_seconds_streams_frames_and_moves_meter`), real-mic 50-cycle press/release leak test, and 5-min `tray` idle + 20-PTT-cycle hook/mic resource check + idle DLL verification (`mmdevapi`/`AudioSes`).
+  - Rough recognition check on English, Hindi, and Telugu (`en-US` SAPI voices `David`/`Zira` exist; **no Hindi or Telugu SAPI voices** are installed on this PC).
+
 ## Next step
-**STOP — awaiting user `"next"`.** Do **not** start M5 until approved.
+**STOP — awaiting user approval for `local-stt` + `whisper:small` download and `"go"` for real-mic/hook tests.** Do **not** start M6.
 - Remember sync checkpoints: re-run upstream sync review **before M7** and **before M13**.
 - What remains for M7–M10: companion cursor/flight/ripple/rings/shimmer overlay (`T1`, `T9`, `T10`), draw overlay + `draw.event` + `clamp_draw_color` (`T2`), popover/onboarding/settings/answer card/about (`T4`–`T6`, `T8`, `T11`), Drive mode consent + indigo confirmation pill (`T3`, plus terminal-open confirmation).
