@@ -183,6 +183,13 @@
   - Limits: tunable sensitivity, cooldown, max triggers per minute, no audio stored, idle CPU <= 1% (measured), plus a self-test playing recorded snaps and background noise (music, typing, speech) to report real false-trigger rate.
   - Do not change `protocol/`. Do not build camera, hand-gesture, head-marking, or game-playing features; write a short RFC in `docs/` covering camera frames, consent, privacy, and model cost, then stop.
 
+## Prompt C (gated — NOT started)
+- **Gate:** Do **not** start until the user decides the upstream `v0.2.0` sync option (1, 2, or 3).
+- **Scope:**
+  - **Part A (Blue theme, WindowsFall UI only):** Single OS-neutral theme module (hex/RGB literals forbidden outside theme via grep); light & dark blue palette with computed WCAG AA ratios (`4.5:1` text, `3:1` large text/icons), high-contrast (`SPI_GETHIGHCONTRAST`) + Reduce Motion; show palette table and wait for OK before applying; recolour procedural tray icons + original WindowsFall app icon & companion shape (never copy upstream logo/droplet/assets; never use upstream competitor name or OpenAI branding); add theme acceptance rows to M7–M10.
+  - **Part B ("Is it really free" audit):** Repo-wide search for license keys/activation/trials/paywalls/entitlement/telemetry/analytics/upstream update feeds (report every hit with file:line, do not remove third-party terms); draft "Cost and free options" README section with verified current free-tier facts; confirm M12 updater targets user's fork + signing key and stays opt-in.
+  - **Part C (QA campaign → `WINDOWSFALL_QA_REPORT.md`):** Repeatable harness + table/JSON output; text + `--voice-file` (live mic BLOCKED until M5), English + `hi`/`te` if supported; instant-command matrix, `open`-app matrix, action matrix by app type, safety/privacy/recovery checks, 10-minute resource check; Drive/stress/multi-app strictly in Windows Sandbox/VM, never send real email, announce hook tests before running. Report first; fix only after approval.
+
 ## Next step
 **STOP — awaiting user decision on upstream `v0.2.0` sync option (1, 2, or 3) documented in `WINDOWSFALL_PLAN.md` §9** (do **not** merge, rebase, or start M5 until approved).
 - Still pending quiet-desktop window: `FREEFALL_WINDOWS_E2E=1` `ptt_and_double_esc_work_while_brain_is_suspended` (reports `max_callback_ns` and records Scenario 6 evidence).
