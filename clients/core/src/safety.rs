@@ -2,6 +2,8 @@
 //! agent, the session mode gates every command, and confirmations default to
 //! deny. Mirrors `KillSwitch` and `InputArbiter` in the Swift client.
 
+use serde::{Deserialize, Serialize};
+
 use crate::protocol::Mode;
 
 /// Tag put on every input event the agent posts, so the monitor can tell agent
@@ -80,23 +82,101 @@ pub enum Decision {
     KillAll,
 }
 
+/// How much pointer motion counts as "you took control" (matches Swift `Safety.swift`).
+///
+/// - `Standard` (default): 3 motion events within 0.25 s, any distance.
+/// - `Sensitive`: 2 motion events within 0.25 s.
+/// - `Assistive`: 3 motion events within 0.5 s covering at least 48 px straight-line.
+///
+/// Click, key, scroll, and Esc twice always behave the same in every tolerance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PointerTolerance {
+    Sensitive,
+    #[default]
+    Standard,
+    Assistive,
+}
+
+impl PointerTolerance {
+    pub fn move_threshold(self) -> usize {
+        if self == PointerTolerance::Sensitive { 2 } else { 3 }
+    }
+
+    pub fn move_window(self) -> f64 {
+        if self == PointerTolerance::Assistive { 0.5 } else { 0.25 }
+    }
+
+    pub fn min_travel(self) -> f64 {
+        if self == PointerTolerance::Assistive { 48.0 } else { 0.0 }
+    }
+
+    /// Background mode keeps `Standard`, matching `Safety.swift::effective(for:)`.
+    pub fn effective(self, mode: Mode) -> PointerTolerance {
+        if mode == Mode::Background {
+            PointerTolerance::Standard
+        } else {
+            self
+        }
+    }
+}
+
+const MAX_MOVES: usize = 64;
+
 #[derive(Debug, Clone, Default)]
 pub struct InputArbiter {
     pub kill: KillSwitch,
-    moves: Vec<f64>,
+    pub move_threshold: usize,
+    pub move_window: f64,
+    pub min_travel: f64,
+    moves: Vec<(f64, Option<(f64, f64)>)>,
+    last_user_input: Option<f64>,
 }
 
 impl InputArbiter {
     pub fn new() -> Self {
-        InputArbiter {
-            kill: KillSwitch::new(),
-            moves: Vec::new(),
-        }
+        Self::with_tolerance(PointerTolerance::Standard)
     }
+
+    pub fn with_tolerance(tolerance: PointerTolerance) -> Self {
+        let mut a = InputArbiter {
+            kill: KillSwitch::new(),
+            move_threshold: 3,
+            move_window: 0.25,
+            min_travel: 0.0,
+            moves: Vec::new(),
+            last_user_input: None,
+        };
+        a.apply_tolerance(tolerance);
+        a
+    }
+
+    pub fn apply_tolerance(&mut self, tolerance: PointerTolerance) {
+        self.move_threshold = tolerance.move_threshold();
+        self.move_window = tolerance.move_window();
+        self.min_travel = tolerance.min_travel();
+        self.moves.clear();
+    }
+
+    pub fn last_user_input(&self) -> Option<f64> {
+        self.last_user_input
+    }
+
+    pub fn idle_for(&self, now: f64) -> f64 {
+        self.last_user_input.map(|t| now - t).unwrap_or(f64::INFINITY)
+    }
+
     pub fn observe(&mut self, e: UserEvent, agent_busy: bool) -> Decision {
+        self.observe_at(e, None, agent_busy)
+    }
+
+    /// Like [`Self::observe`], with optional global pointer position for
+    /// `PointerTolerance::Assistive` straight-line distance checks.
+    pub fn observe_at(&mut self, e: UserEvent, pos: Option<(f64, f64)>, agent_busy: bool) -> Decision {
         if e.tag == EVENT_TAG {
             return Decision::Ignore;
         }
+        self.last_user_input = Some(e.t);
         if let UserEventKind::KeyDown { escape: true } = e.kind {
             if self.kill.on_escape(e.t) {
                 return Decision::KillAll;
@@ -113,13 +193,26 @@ impl InputArbiter {
         match e.kind {
             UserEventKind::KeyDown { .. } | UserEventKind::MouseDown | UserEventKind::Scroll => Decision::Interrupt,
             UserEventKind::MouseMove => {
-                self.moves.retain(|t| e.t - t <= 0.25);
-                self.moves.push(e.t);
-                if self.moves.len() >= 3 {
-                    Decision::Interrupt
-                } else {
-                    Decision::Ignore
+                self.moves.retain(|(t, _)| e.t - t <= self.move_window);
+                if self.moves.len() >= MAX_MOVES {
+                    self.moves.remove(0);
                 }
+                self.moves.push((e.t, pos));
+                if self.moves.len() < self.move_threshold {
+                    return Decision::Ignore;
+                }
+                if self.min_travel > 0.0
+                    && let Some((_, Some((ax, ay)))) = self.moves.first().copied()
+                    && let Some((bx, by)) = pos
+                {
+                    let dist = (bx - ax).hypot(by - ay);
+                    return if dist >= self.min_travel {
+                        Decision::Interrupt
+                    } else {
+                        Decision::Ignore
+                    };
+                }
+                Decision::Interrupt
             }
             UserEventKind::KeyUp | UserEventKind::MouseUp => Decision::Ignore,
         }
@@ -226,5 +319,45 @@ mod tests {
         );
         assert!(check_mode(Mode::Guide, Some(Mode::Guide), true, true).is_err());
         assert_eq!(ConfirmPolicy::default(), ConfirmPolicy::Deny);
+    }
+
+    #[test]
+    fn pointer_tolerance_matches_safety_swift_semantics() {
+        assert_eq!(PointerTolerance::default(), PointerTolerance::Standard);
+        assert_eq!(
+            PointerTolerance::Assistive.effective(Mode::Background),
+            PointerTolerance::Standard
+        );
+        assert_eq!(
+            PointerTolerance::Assistive.effective(Mode::Drive),
+            PointerTolerance::Assistive
+        );
+
+        let mv = |t| UserEvent {
+            kind: UserEventKind::MouseMove,
+            tag: 0,
+            t,
+        };
+
+        // Sensitive: 2 moves within 0.25 s.
+        let mut sens = InputArbiter::with_tolerance(PointerTolerance::Sensitive);
+        assert_eq!(sens.observe_at(mv(0.0), Some((0.0, 0.0)), true), Decision::Ignore);
+        assert_eq!(sens.observe_at(mv(0.1), Some((1.0, 0.0)), true), Decision::Interrupt);
+
+        // Assistive: jitter under 48 px in 0.5 s does not interrupt.
+        let mut asst = InputArbiter::with_tolerance(PointerTolerance::Assistive);
+        assert_eq!(asst.observe_at(mv(0.0), Some((100.0, 100.0)), true), Decision::Ignore);
+        assert_eq!(asst.observe_at(mv(0.2), Some((120.0, 100.0)), true), Decision::Ignore);
+        assert_eq!(asst.observe_at(mv(0.4), Some((135.0, 120.0)), true), Decision::Ignore); // ~40.3 px
+        // Deliberate move >= 48 px straight-line interrupts.
+        assert_eq!(
+            asst.observe_at(mv(0.45), Some((148.0, 100.0)), true),
+            Decision::Interrupt
+        );
+        // Without coordinates, count alone decides (matches Safety.swift).
+        let mut asst_no_pos = InputArbiter::with_tolerance(PointerTolerance::Assistive);
+        assert_eq!(asst_no_pos.observe(mv(0.0), true), Decision::Ignore);
+        assert_eq!(asst_no_pos.observe(mv(0.2), true), Decision::Ignore);
+        assert_eq!(asst_no_pos.observe(mv(0.4), true), Decision::Interrupt);
     }
 }

@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::protocol::{DEFAULT_BRAIN_URL, Mode};
+use crate::ptt::PttBinding;
+use crate::safety::PointerTolerance;
 use crate::secrets::{KNOWN_KEY_NAMES, looks_like_secret_value, redact};
 use crate::transport::loopback_addr;
 
@@ -60,6 +62,8 @@ pub struct Settings {
     #[serde(default = "default_ptt_shortcut")]
     pub ptt_shortcut: String,
     #[serde(default)]
+    pub pointer_tolerance: PointerTolerance,
+    #[serde(default)]
     pub disclosure_accepted: bool,
     /// Preserves unknown fields from newer versions, after rejecting any
     /// key-like names or secret-shaped values during [`Self::validate`].
@@ -79,6 +83,7 @@ impl Default for Settings {
             local_whisper: false,
             voice_language: String::new(),
             ptt_shortcut: default_ptt_shortcut(),
+            pointer_tolerance: PointerTolerance::default(),
             disclosure_accepted: false,
             extra: BTreeMap::new(),
         }
@@ -100,6 +105,7 @@ impl fmt::Debug for Settings {
             .field("local_whisper", &self.local_whisper)
             .field("voice_language", &redact(&self.voice_language, &[]))
             .field("ptt_shortcut", &redact(&self.ptt_shortcut, &[]))
+            .field("pointer_tolerance", &self.pointer_tolerance)
             .field("disclosure_accepted", &self.disclosure_accepted)
             .field("extra_keys", &extra_keys)
             .finish()
@@ -144,6 +150,7 @@ impl Settings {
             }
         }
         validate_extra_map(&self.extra, "")?;
+        PttBinding::parse(&self.ptt_shortcut)?;
         Ok(())
     }
 
