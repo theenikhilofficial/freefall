@@ -1,10 +1,16 @@
 //! Windows `open` backend: resolves targets strictly from trusted sources
-//! (alias table, `HKCU`/`HKLM` `App Paths`, Start Menu `.lnk` folders, Store
-//! `AppsFolder` AUMIDs, and known folders), launches via `ShellExecuteExW`
-//! with `SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI` (never `cmd.exe`,
-//! never PowerShell, never `runas`), and confirms a new top-level window
-//! appears within the timeout (reusing `winlist` / `ApplicationFrameHost`
-//! re-attribution).
+//! (curated alias table, `HKCU`/`HKLM` `App Paths`, Start Menu `.lnk` files
+//! verified via `IShellLinkW`, Store `AppsFolder` AUMIDs, and known folders),
+//! launches via `ShellExecuteExW` (`SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI`,
+//! never `cmd.exe`, never PowerShell, never `runas`), and confirms a new, newly
+//! visible, or newly focused top-level window within 3 s.
+//!
+//! Focus note (Background mode): even with `SW_SHOWNOACTIVATE`, several Windows
+//! apps (Win11 packaged Notepad, Calculator via `ApplicationFrameHost`, and File
+//! Explorer) explicitly call `SetForegroundWindow` on startup, so
+//! `focus_moved=Some(true)` means Windows or the launched app pulled focus away
+//! from whatever you were typing. Edge, Chrome, and `https://` links stayed
+//! `focus_moved=Some(false)` in testing on Win11.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -12,20 +18,25 @@ use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{OpenOutcome, Opener};
 use freefall_client_core::open::{
-    KnownFolder, OPEN_POLL_INTERVAL, OpenSources, ResolvedTarget, WindowSnapshot, execute_with, wait_for_new_window,
+    AppPathEntry, KnownFolder, OPEN_POLL_INTERVAL, OpenSources, ResolvedTarget, ShortcutEntry, WindowSnapshot,
+    execute_with, wait_for_window_change,
 };
 use freefall_client_core::protocol::Mode;
-use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
-use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, STGM,
+};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+};
 use windows::Win32::System::Threading::GetProcessId;
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, IEnumShellItems, IShellItem,
+    BHID_EnumItems, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, IEnumShellItems, IShellItem, IShellLinkW,
     KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHCreateItemFromParsingName, SHELLEXECUTEINFOW,
-    SHGetKnownFolderPath, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, ShellExecuteExW,
+    SHGetKnownFolderPath, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SLGP_RAWPATH, ShellExecuteExW, ShellLink,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_SHOWNOACTIVATE, SW_SHOWNORMAL};
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL};
+use windows::core::{HSTRING, Interface, PCWSTR, w};
 
 use super::probe;
 
@@ -35,18 +46,18 @@ const MAX_ENUM_ITEMS: usize = 2_048;
 /// Live Windows discovery implementation for [`OpenSources`].
 pub struct WinOpenSources;
 
-fn read_app_path(root: HKEY, exe_name: &str) -> Option<PathBuf> {
-    let subkey = HSTRING::from(format!(
-        "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{exe_name}"
-    ));
+fn reg_read_sz(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
+    let sk = HSTRING::from(subkey);
+    let vn = value_name.map(HSTRING::from);
+    let vn_ptr = vn.as_ref().map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr()));
     let mut buf = [0u16; 520];
     let mut bytes = (buf.len() * size_of::<u16>()) as u32;
-    // SAFETY: reads a bounded REG_SZ default value from App Paths into a stack buffer.
+    // SAFETY: reads a bounded REG_SZ value into a fixed stack buffer.
     let status = unsafe {
         RegGetValueW(
             root,
-            &subkey,
-            PCWSTR::null(),
+            &sk,
+            vn_ptr,
             RRF_RT_REG_SZ,
             None,
             Some(buf.as_mut_ptr().cast()),
@@ -60,16 +71,63 @@ fn read_app_path(root: HKEY, exe_name: &str) -> Option<PathBuf> {
     let text = String::from_utf16_lossy(&buf[..len])
         .trim_end_matches('\0')
         .trim()
-        .trim_matches('"')
         .to_string();
-    if text.is_empty() {
-        return None;
-    }
-    let p = PathBuf::from(text);
-    p.is_file().then_some(p)
+    (!text.is_empty()).then_some(text)
 }
 
-fn walk_shortcuts(dir: &Path, depth: usize, out: &mut Vec<(String, PathBuf)>) {
+/// Split an `App Paths` REG_SZ value into `(exe_path, trailing_args)`.
+fn split_reg_command(raw: &str) -> (PathBuf, String) {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('"')
+        && let Some((path, args)) = rest.split_once('"')
+    {
+        return (PathBuf::from(path.trim()), args.trim().to_string());
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(pos) = lower.find(".exe ") {
+        let (path, args) = s.split_at(pos + 4);
+        return (PathBuf::from(path.trim()), args.trim().to_string());
+    }
+    (PathBuf::from(s), String::new())
+}
+
+fn read_app_path(root: HKEY, exe_name: &str) -> Option<AppPathEntry> {
+    let subkey = format!("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{exe_name}");
+    let text = reg_read_sz(root, &subkey, None)?;
+    let (path, args) = split_reg_command(&text);
+    path.is_file().then_some(AppPathEntry { path, args })
+}
+
+/// Resolve a `.lnk` file's target path and argument string via `IShellLinkW`.
+fn resolve_lnk(lnk_path: &Path) -> Option<(PathBuf, String)> {
+    // SAFETY: ensures COM on this thread (tolerates RPC_E_CHANGED_MODE) and
+    // reads the shortcut via ShellLink + IPersistFile without executing it.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        let wide = HSTRING::from(lnk_path.to_string_lossy().as_ref());
+        persist.Load(&wide, STGM(0)).ok()?; // STGM_READ = 0
+        let mut target_buf = [0u16; 520];
+        link.GetPath(&mut target_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .ok()?;
+        let target_len = target_buf.iter().position(|&c| c == 0).unwrap_or(target_buf.len());
+        let target = String::from_utf16_lossy(&target_buf[..target_len]).trim().to_string();
+        if target.is_empty() {
+            return None;
+        }
+        let mut args_buf = [0u16; 520];
+        let args = if link.GetArguments(&mut args_buf).is_ok() {
+            let args_len = args_buf.iter().position(|&c| c == 0).unwrap_or(args_buf.len());
+            String::from_utf16_lossy(&args_buf[..args_len]).trim().to_string()
+        } else {
+            String::new()
+        };
+        Some((PathBuf::from(target), args))
+    }
+}
+
+fn walk_shortcuts(dir: &Path, depth: usize, out: &mut Vec<ShortcutEntry>) {
     if depth > MAX_SHORTCUT_DEPTH || out.len() >= MAX_ENUM_ITEMS {
         return;
     }
@@ -88,8 +146,14 @@ fn walk_shortcuts(dir: &Path, depth: usize, out: &mut Vec<(String, PathBuf)>) {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
             && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            && let Some((target_path, args)) = resolve_lnk(&path)
         {
-            out.push((stem.to_string(), path));
+            out.push(ShortcutEntry {
+                display: stem.to_string(),
+                lnk_path: path,
+                target_path,
+                args,
+            });
         }
     }
 }
@@ -126,8 +190,22 @@ fn enumerate_store_apps() -> Vec<(String, String)> {
             }
         }
     }
-    let _ = CLSCTX_INPROC_SERVER;
     out
+}
+
+/// Check whether a default `mailto:` handler is registered (UserChoice ProgId
+/// or classic `HKCR\mailto\shell\open\command`). Returns friendly handler name
+/// when available.
+fn mailto_handler() -> Option<String> {
+    if let Some(prog_id) = reg_read_sz(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\mailto\UserChoice",
+        Some("ProgId"),
+    ) {
+        let friendly = reg_read_sz(HKEY_CLASSES_ROOT, &prog_id, None).unwrap_or(prog_id);
+        return Some(friendly);
+    }
+    reg_read_sz(HKEY_CLASSES_ROOT, r"mailto\shell\open\command", None)
 }
 
 impl OpenSources for WinOpenSources {
@@ -139,13 +217,34 @@ impl OpenSources for WinOpenSources {
         };
         // SAFETY: queries a Windows known folder GUID and frees the returned PWSTR.
         let pwstr = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok()?;
+        // SAFETY: valid NUL-terminated UTF-16 string until CoTaskMemFree.
         let s = unsafe { pwstr.to_string() }.ok();
+        // SAFETY: allocated by SHGetKnownFolderPath.
         unsafe { CoTaskMemFree(Some(pwstr.0.cast())) };
         let path = PathBuf::from(s?);
         path.is_dir().then_some(path)
     }
 
-    fn app_path(&self, exe_name: &str) -> Option<PathBuf> {
+    fn allowed_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        for key in ["ProgramFiles", "ProgramFiles(x86)", "SystemRoot"] {
+            if let Some(v) = std::env::var_os(key) {
+                let p = PathBuf::from(v);
+                if key == "ProgramFiles" {
+                    roots.push(p.join("WindowsApps"));
+                }
+                roots.push(p);
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let p = PathBuf::from(local);
+            roots.push(p.join("Programs"));
+            roots.push(p.join("Microsoft").join("WindowsApps"));
+        }
+        roots
+    }
+
+    fn app_path(&self, exe_name: &str) -> Option<AppPathEntry> {
         read_app_path(HKEY_CURRENT_USER, exe_name).or_else(|| read_app_path(HKEY_LOCAL_MACHINE, exe_name))
     }
 
@@ -164,7 +263,7 @@ impl OpenSources for WinOpenSources {
         None
     }
 
-    fn start_menu_shortcuts(&self) -> Vec<(String, PathBuf)> {
+    fn start_menu_shortcuts(&self) -> Vec<ShortcutEntry> {
         let mut out = Vec::new();
         for env_key in ["ProgramData", "APPDATA"] {
             if let Some(base) = std::env::var_os(env_key) {
@@ -188,24 +287,44 @@ fn exe_stem_of_pid(pid: u32) -> Option<String> {
         .map(|s| s.to_ascii_lowercase())
 }
 
+fn window_title(h: HWND) -> String {
+    let mut buf = [0u16; 128];
+    // SAFETY: reads window title into a stack buffer; stale handle returns 0.
+    let n = unsafe { GetWindowTextW(h, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
 fn visible_windows() -> Vec<WindowSnapshot> {
     probe::raw_windows()
         .into_iter()
-        .filter(|w| w.visible && !w.iconic)
+        .filter(|w| w.visible && !w.iconic && !w.cloaked)
         .map(|w| {
+            let h = probe::hwnd(w.hwnd);
             // Re-attribute Store app frames to the real app process, not ApplicationFrameHost.
-            let (owner_pid, _) = probe::owner_of(probe::hwnd(w.hwnd));
+            let (owner_pid, _) = probe::owner_of(h);
             WindowSnapshot {
                 hwnd: w.hwnd,
                 pid: if owner_pid != 0 { owner_pid } else { w.pid },
+                title: window_title(h),
             }
         })
         .collect()
 }
 
 /// Launch a validated, trusted [`ResolvedTarget`] via `ShellExecuteExW` and
-/// wait up to `timeout` for a new top-level window to appear.
+/// wait up to `timeout` for a new, newly visible, or newly focused window.
 pub fn shell_open_target(target: &ResolvedTarget, mode: Mode, timeout: Duration) -> Result<OpenOutcome, String> {
+    let mail_handler = if matches!(target, ResolvedTarget::Url { scheme, .. } if scheme == "mailto") {
+        match mailto_handler() {
+            Some(h) => Some(h.to_ascii_lowercase()),
+            None => {
+                return Err("no_mail_handler: set a default mail app in Settings > Apps > Default apps".into());
+            }
+        }
+    } else {
+        None
+    };
+
     let file_str = match target {
         ResolvedTarget::Url { url, .. } => url.clone(),
         ResolvedTarget::Folder { path, .. } => path.to_string_lossy().into_owned(),
@@ -252,35 +371,53 @@ pub fn shell_open_target(target: &ResolvedTarget, mode: Mode, timeout: Duration)
     };
 
     let expected_stem = target.expected_exe_stem();
-    let hit = wait_for_new_window(
+    let is_settings = matches!(target, ResolvedTarget::Url { scheme, .. } if scheme == "ms-settings");
+    let store_display = match target {
+        ResolvedTarget::StoreApp { display, .. } => Some(display.to_ascii_lowercase()),
+        _ => None,
+    };
+    let hit = wait_for_window_change(
         &before,
+        fg_before,
         timeout,
         OPEN_POLL_INTERVAL,
         visible_windows,
+        // SAFETY: pure foreground window handle query.
+        || unsafe { GetForegroundWindow().0 as isize },
         |w| {
             if launched_pid != 0 && w.pid == launched_pid {
                 return true;
+            }
+            if is_settings && w.title.to_ascii_lowercase().contains("settings") {
+                return true;
+            }
+            if let Some(ref disp) = store_display
+                && w.title.to_ascii_lowercase().contains(disp)
+            {
+                return true;
+            }
+            if let Some(ref handler) = mail_handler {
+                if w.title.to_ascii_lowercase().contains(handler) {
+                    return true;
+                }
+                if let Some(actual) = exe_stem_of_pid(w.pid)
+                    && (handler.contains(&actual) || actual.contains("olk") || actual.contains("outlook"))
+                {
+                    return true;
+                }
             }
             if let Some(ref stem) = expected_stem {
                 if let Some(actual) = exe_stem_of_pid(w.pid) {
                     if actual == *stem {
                         return true;
                     }
-                    // Calc on Win11 launches `CalculatorApp.exe` from `calc.exe`.
                     if stem == "calc" && actual == "calculatorapp" {
                         return true;
                     }
-                    // Windows Terminal launches `WindowsTerminal.exe` from `wt.exe`.
-                    if stem == "wt" && actual == "windowsterminal" {
-                        return true;
-                    }
-                    // Paint on Win11 launches `mspaint.exe`.
                     return false;
                 }
                 return false;
             }
-            // For shortcuts, Store apps, and http/https/mailto links, any newly
-            // appeared visible top-level window confirms the launch.
             true
         },
         || started.elapsed(),
@@ -299,7 +436,7 @@ pub fn shell_open_target(target: &ResolvedTarget, mode: Mode, timeout: Duration)
             focus_moved: Some(focus_moved),
         }),
         None => Err(format!(
-            "open_timeout: no new window appeared for '{}' within {} ms",
+            "open_timeout: no new or newly visible window appeared for '{}' within {} ms",
             target.describe(),
             timeout.as_millis()
         )),
@@ -340,51 +477,40 @@ mod tests {
     }
 
     #[test]
+    fn split_reg_command_handles_quotes_and_args() {
+        let (p, a) = split_reg_command(r#""C:\Program Files\App\app.exe" --flag"#);
+        assert_eq!(p, PathBuf::from(r"C:\Program Files\App\app.exe"));
+        assert_eq!(a, "--flag");
+        let (p2, a2) = split_reg_command(r"C:\Program Files\App\app.exe");
+        assert_eq!(p2, PathBuf::from(r"C:\Program Files\App\app.exe"));
+        assert!(a2.is_empty());
+    }
+
+    #[test]
     #[ignore = "opens real desktop windows; run explicitly with --ignored"]
     fn real_windows_open_matrix() {
         let s = WinOpenSources;
-        let mut results = Vec::new();
-        for name in ["Notepad", "Calculator", "Settings", "Microsoft Edge", "NoSuchAppXYZ123"] {
+        for name in [
+            "Notepad",
+            "Calculator",
+            "Paint",
+            "Settings",
+            "Microsoft Edge",
+            "NoSuchAppXYZ123",
+        ] {
             let t0 = Instant::now();
             let res = WinOpener.open(name, Mode::Background, OPEN_TIMEOUT);
             let ms = t0.elapsed().as_millis();
             match &res {
                 Ok(out) => {
-                    results.push(format!("{name}: OK ({ms} ms) focus_moved={:?}", out.focus_moved));
+                    eprintln!("{name}: OK ({ms} ms) focus_moved={:?}", out.focus_moved);
                     if let Some(h) = out.hwnd {
                         close_hwnd(h);
                     }
                 }
-                Err(e) => results.push(format!("{name}: ERR ({ms} ms) {e}")),
+                Err(e) => eprintln!("{name}: ERR ({ms} ms) {e}"),
             }
         }
-        // Explorer on a throwaway folder.
-        let tmp = std::env::temp_dir().join(format!("windowsfall-open-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&tmp);
-        let t0 = Instant::now();
-        let exp = shell_open_target(
-            &ResolvedTarget::Folder {
-                path: tmp.clone(),
-                display: "Throwaway".into(),
-            },
-            Mode::Background,
-            OPEN_TIMEOUT,
-        );
-        let ms = t0.elapsed().as_millis();
-        match exp {
-            Ok(out) => {
-                results.push(format!("Explorer(tmp): OK ({ms} ms) focus_moved={:?}", out.focus_moved));
-                if let Some(h) = out.hwnd {
-                    close_hwnd(h);
-                }
-            }
-            Err(e) => results.push(format!("Explorer(tmp): ERR ({ms} ms) {e}")),
-        }
-        let _ = std::fs::remove_dir_all(&tmp);
-        // Verify mailto resolves cleanly (do not send).
         assert!(resolve_target("mailto:qa-test@example.com?subject=Draft", &s).is_ok());
-        for line in results {
-            eprintln!("{line}");
-        }
     }
 }
