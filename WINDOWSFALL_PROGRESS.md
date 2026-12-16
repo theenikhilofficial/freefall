@@ -5,7 +5,7 @@
 - **Last updated:** 2026-12-16
 - **Repo root:** `D:\wf` (fork `https://github.com/theenikhilofficial/freefall.git`, upstream `https://github.com/walidboulanouar/freefall.git`)
 - **Active branch:** `windowsfall` (branched from `main` at `7709dd5`, tracking `origin/windowsfall`, re-authored to `237396861+theenikhilofficial@users.noreply.github.com`)
-- **Current milestone:** **Quiet-desktop E2E run + all 5 P0 safety fixes committed & verified (`158/158` workspace tests)** — **STOPPED** awaiting user decision on upstream `v0.2.0` sync option (1, 2, or 3) before `open` launcher / M5 / Prompt C.
+- **Current milestone:** **Prompt Blue Steps 0–4 complete (Cobalt theme, guard test, tray icons, `.ico`, WiX assets, README banner, theme-acceptance rows) + M3 vs HEAD hook check** — **STOPPED** awaiting user `"next"` / sync option (1, 2, or 3).
 - **Toolchain verified on this PC (Windows 11 Home Single Language `10.0.26300`, x64):**
   - `git version 2.56.1.windows.2` (`C:\Program Files\Git\cmd\git.exe`)
   - `rustup 1.29.3`, `rustc 1.100.1`, `cargo 1.100.1`, `clippy 0.1.100`, `rustfmt 1.11.0-stable` (`stable-x86_64-pc-windows-msvc`; no `rust-toolchain` file in repo, satisfies `>= 1.85`)
@@ -246,6 +246,23 @@
      ```
    - **Expected:** Capture should default to the primary monitor (`\\.\DISPLAY1`, `1920×1080`), matching `windowsfall` (`EnumDisplayMonitors` sorts `MONITORINFOF_PRIMARY` first). Note: `\\.\DISPLAY1` also uses 125% scaling while `\\.\DISPLAY5` is 100%, so any monitor-index assumption between `mss` and Win32 should be checked.
 
+## Hook E2E Root-Cause Check (Item 0 — NO M4 regression)
+- Re-ran `the_hooks_see_the_users_escape_twice_and_ignore_the_agents` twice on HEAD: both failed at `e2e_windows.rs:361` with `[Ignore x4, Interrupt x4, Ignore x2, Interrupt x20+]` (real hardware mouse-motion stream arriving during the 300 ms window; `assert!(!monitor.is_stopped())` on line 356 passed).
+- Compared against detached worktree at M3 (`cdfc301`): `M3_RC=0` (`0.47s`).
+- Ran 10 s raw `WH_MOUSE_LL`/`WH_KEYBOARD_LL` probe: **0** phantom mouse events (only the 8 injected Esc events from the concurrent `cdfc301` run).
+- Re-ran HEAD immediately afterwards: **`HEAD_RC=0` (`0.41s`)**.
+- **Root cause:** `CLOCK.get_or_init(Instant::now)` is intact at `win/monitor.rs:270`; **no M4 regression**. Line 361 uses `Standard` tolerance (3 moves = `Interrupt`, any distance) over `Monitor::drain()`, making the test sensitive to any micro-motion during the 300 ms wait. Proposed tolerance-aware diff NOT committed yet (awaiting approval).
+
+## Prompt Blue — Cobalt Blue & White Theme (COMPLETE & VERIFIED)
+- **Approved decisions:** Candidate A (**Cobalt `#1D4ED8` light / `#60A5FA` dark**); `done` = primary blue + check glyph (not green); `paused` = calm slate + pause bars (not amber); `confirm` = deep indigo (`#4338CA` / `#A5B4FC`); `warning` (`#92400E` / `#FBBF24`) strictly reserved for rare safety notices (e.g. elevated UAC window warning); `error` = red + `!`. Original motif: **falling cursor arrow with a short dot trail** (no paper plane, no four squares, no droplet, zero `"Skydive"` wording).
+- **Commits:**
+  - `c969dcf` — `clients/core/src/theme.rs` (tokens, WCAG 2.1 checker, `clamp_draw_color`, `CompanionState`/`StateGlyph`, `Radius`/`Space`/`TypeScale`/`Shadow`/`Motion`), `clients/windows/src/win/theme.rs` (`SPI_GETHIGHCONTRAST` + live `GetSysColor`, `SPI_GETCLIENTAREAANIMATION`), `clients/windows/tests/theme_guard.rs` (confirmed failing on old `win/tray.rs:98-102` before Step 3, then passing).
+  - `f1ec841` — `clients/windows/src/tray_art.rs` (supersampled pure-Rust renderer from `Palette` tokens + PNG/ICO/BMP encoders, zero new crates), `win/tray.rs` redrawn from tokens (`16×16`/`32×32`, `SM_CXSMICON`), [docs/windowsfall-tray-contact-sheet.png](file:///D:/wf/docs/windowsfall-tray-contact-sheet.png) (8 states × L/D/HC at `32×32` + `16×16`), [clients/windows/packaging/assets/windowsfall.ico](file:///D:/wf/clients/windows/packaging/assets/windowsfall.ico) (all 7 32-bit sizes: `16, 24, 32, 48, 64, 128, 256`), `banner.bmp` (`493×58`), `dialog.bmp` (`493×312`), `license.rtf` (MIT verbatim + credit), `WindowsFall.wxs` (`ARPPRODUCTICON` + Start menu shortcut; `<ui:WixUI>` noted for M13), `build-msi.ps1`, [docs/windowsfall-readme-banner.svg](file:///D:/wf/docs/windowsfall-readme-banner.svg), `clients/windows/README.md`.
+  - `47cc372` — 12 Theme Acceptance rows (`T1`–`T12`) added to `WINDOWSFALL_PLAN.md` §10 and `WINDOWSFALL_ACCEPTANCE.md` (real L/D/HC `--shot`/`--self-test` screenshots required before marking done).
+- **Zero edits** to `app/`, `src/freefall/`, or `protocol/`. `SKYDIVE_HITS=0` across all new/edited files.
+
 ## Next step
-**STOP — awaiting user decision on upstream `v0.2.0` sync option (1, 2, or 3)** from `WINDOWSFALL_PLAN.md` §9 before building the `ShellExecuteExW` `open` launcher, starting M5, or running Prompt C.
-- Optional quiet-desktop re-run of `the_hooks_see_the_users_escape_twice_and_ignore_the_agents` (hit residual mouse `Interrupt` events on line 361 during this pass).
+**STOP — awaiting user `"next"` and decision on:**
+1. Proposed tolerance-aware diff for `e2e_windows.rs:361` (shown in report; not committed).
+2. Upstream `v0.2.0` sync option (1, 2, or 3) from `WINDOWSFALL_PLAN.md` §9 (before `ShellExecuteExW` `open` launcher or M5).
+3. What remains for M7–M10: companion cursor/flight/ripple/rings/shimmer overlay (`T1`, `T9`, `T10`), draw overlay + `draw.event` + `clamp_draw_color` (`T2`), popover/onboarding/settings/answer card/about (`T4`–`T6`, `T8`, `T11`), Drive mode consent + indigo confirmation pill (`T3`).

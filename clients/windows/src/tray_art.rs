@@ -237,7 +237,7 @@ fn glyph_alpha(glyph: StateGlyph, x: f32, y: f32) -> f32 {
         StateGlyph::VoiceRings => {
             // Bold mic dot + one crisp outer ring (stays razor-sharp at 16x16).
             let d = ((x - 0.5) * (x - 0.5) + (y - 0.5) * (y - 0.5)).sqrt();
-            if d <= 0.12 || (d >= 0.23 && d <= 0.33) {
+            if d <= 0.12 || (0.23..=0.33).contains(&d) {
                 1.0
             } else {
                 0.0
@@ -267,7 +267,7 @@ fn glyph_alpha(glyph: StateGlyph, x: f32, y: f32) -> f32 {
             let d = (dx * dx + dy * dy).sqrt();
             let ang = dy.atan2(dx);
             // 270-degree open countdown arc + center pip.
-            if d <= 0.08 || ((d >= 0.21 && d <= 0.31) && !(ang > -1.45 && ang < 0.05)) {
+            if d <= 0.08 || ((0.21..=0.31).contains(&d) && !(ang > -1.45 && ang < 0.05)) {
                 1.0
             } else {
                 0.0
