@@ -77,6 +77,11 @@ if ($LASTEXITCODE -ne 0) { throw "compileall failed" }
 if ($LASTEXITCODE -ne 0) { throw "the bundled brain does not import" }
 Copy-Item (Join-Path $Here "windowsfall-brain.cmd") $Stage
 Copy-Item (Join-Path $Root "LICENSE") (Join-Path $Stage "LICENSE.txt")
+$Assets = Join-Path $Here "assets"
+foreach ($asset in "windowsfall.ico", "banner.bmp", "dialog.bmp", "license.rtf") {
+  $assetPath = Join-Path $Assets $asset
+  if (-not (Test-Path $assetPath)) { throw "missing installer asset: $assetPath" }
+}
 
 # Nothing in the package may name the checkout or the stage folder: fail the
 # build if any file does. The cargo home (the build user's profile) is checked

@@ -25,6 +25,7 @@ pub mod frame;
 pub mod hooks;
 pub mod keys;
 pub mod keys_cli;
+pub mod tray_art;
 pub mod uia;
 pub mod winlist;
 

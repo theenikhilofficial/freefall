@@ -11,6 +11,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use freefall_client_core::brain::TrayState;
+use freefall_client_core::theme::{ColorScheme, CompanionState};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
@@ -25,10 +26,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, ICONINFO, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
-    WM_CONTEXTMENU, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_POPUP,
+    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, ICONINFO, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSMICON, SetForegroundWindow,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, UnregisterClassW,
+    WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -93,24 +94,17 @@ fn state_index(s: TrayState) -> usize {
     }
 }
 
-fn state_rgb(s: TrayState) -> (u8, u8, u8) {
-    match s {
-        TrayState::Idle => (0x64, 0x74, 0x8B),      // slate
-        TrayState::Listening => (0x25, 0x63, 0xEB), // blue
-        TrayState::Thinking => (0xD9, 0x77, 0x06),  // amber
-        TrayState::Acting => (0x16, 0xA3, 0x4A),    // green
-        TrayState::Paused => (0x9C, 0xA3, 0xAF),    // gray
-    }
-}
-
 fn create_state_icon(state: TrayState) -> Result<HICON, String> {
-    const SIZE: i32 = 16;
-    let (r, g, b) = state_rgb(state);
+    // SAFETY: GetSystemMetrics is a pure read of the taskbar small-icon metric.
+    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 32);
+    let (palette, _) = crate::win::theme::active_palette(ColorScheme::Light);
+    let img = crate::tray_art::render_state_icon_rgba(CompanionState::from_tray(state), &palette, size as u32);
+    let bgra = img.to_premultiplied_bgra();
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: SIZE,
-            biHeight: -SIZE, // top-down
+            biWidth: size,
+            biHeight: -size, // top-down
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -119,8 +113,9 @@ fn create_state_icon(state: TrayState) -> Result<HICON, String> {
         ..Default::default()
     };
     let mut bits: *mut std::ffi::c_void = ptr::null_mut();
-    // SAFETY: creates a temporary 16x16 32-bit DIB section, fills pixels, builds
-    // an HICON copy, and destroys all temporary GDI objects before returning.
+    // SAFETY: creates a temporary DIB section sized `size x size`, copies
+    // premultiplied pixels from `tray_art`, builds an HICON copy, and frees
+    // every temporary GDI object before returning.
     unsafe {
         let hdc = GetDC(None);
         let color_bmp: HBITMAP =
@@ -133,30 +128,11 @@ fn create_state_icon(state: TrayState) -> Result<HICON, String> {
             let _ = DeleteObject(HGDIOBJ(color_bmp.0));
             return Err("CreateDIBSection returned null bits".into());
         }
-        let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (SIZE * SIZE) as usize);
-        let center = (SIZE as f32 - 1.0) / 2.0;
-        for y in 0..SIZE {
-            for x in 0..SIZE {
-                let dx = x as f32 - center;
-                let dy = y as f32 - center;
-                let dist = (dx * dx + dy * dy).sqrt();
-                let (pr, pg, pb, pa) = if dist <= 5.2 {
-                    (r, g, b, 255u8)
-                } else if dist <= 6.8 {
-                    (255u8, 255u8, 255u8, 240u8)
-                } else if dist <= 7.6 {
-                    let a = ((7.6 - dist) / 0.8 * 180.0).clamp(0.0, 180.0) as u8;
-                    (0u8, 0u8, 0u8, a)
-                } else {
-                    (0u8, 0u8, 0u8, 0u8)
-                };
-                // Premultiplied BGRA.
-                let mul = |c: u8| ((c as u16 * pa as u16) / 255) as u32;
-                pixels[(y * SIZE + x) as usize] = ((pa as u32) << 24) | (mul(pr) << 16) | (mul(pg) << 8) | mul(pb);
-            }
-        }
-        let mask_bits = [0u8; 32];
-        let mask_bmp: HBITMAP = CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bits.as_ptr().cast()));
+        let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (size * size) as usize);
+        pixels.copy_from_slice(&bgra);
+        let mask_len = ((size + 15) / 16 * 2 * size) as usize;
+        let mask_bits = vec![0u8; mask_len];
+        let mask_bmp: HBITMAP = CreateBitmap(size, size, 1, 1, Some(mask_bits.as_ptr().cast()));
         let info = ICONINFO {
             fIcon: true.into(),
             xHotspot: 0,

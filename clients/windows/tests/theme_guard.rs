@@ -47,8 +47,9 @@ fn find_color_literals(src: &str) -> Vec<(usize, String)> {
                 hits.push((idx + 1, needle.to_string()));
             }
         }
-        // 3. `0xAARRGGBB` / `0xRRGGBB` literals (skip Win32 flags like CREATE_NO_WINDOW).
-        if !code.contains("CREATE_NO_WINDOW") && !code.contains("0x0800_0000") {
+        // 3. `0xAARRGGBB` / `0xRRGGBB` literals (skip explicitly non-colour constants:
+        //    Win32 CREATE_NO_WINDOW flag and the IEEE 802.3 CRC-32 polynomial).
+        if !code.contains("CREATE_NO_WINDOW") && !code.contains("0x0800_0000") && !code.contains("0xEDB8_8320") {
             let mut k = 0;
             while k + 2 < bytes.len() {
                 if bytes[k] == b'0' && (bytes[k + 1] == b'x' || bytes[k + 1] == b'X') {

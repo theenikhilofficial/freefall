@@ -1,7 +1,18 @@
+<p align="center">
+  <img src="../../docs/windowsfall-readme-banner.svg" alt="WindowsFall — unofficial Windows edition of Freefall" width="100%">
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2021H2%2B%20%7C%2011-1D4ED8?style=flat-square" alt="Windows 10/11">
+  <img src="https://img.shields.io/badge/edition-unofficial%20fork-1E3A8A?style=flat-square" alt="Unofficial fork">
+  <img src="https://img.shields.io/badge/license-MIT-475569?style=flat-square" alt="MIT license">
+  <img src="https://img.shields.io/badge/theme-Cobalt%20Blue%20%26%20White-60A5FA?style=flat-square" alt="Cobalt blue theme">
+</p>
+
 # WindowsFall
 
-> Independent, unofficial Windows edition based on upstream
-> [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall) (MIT
+> **WindowsFall is an unofficial Windows edition of Freefall by walidboulanouar**
+> ([walidboulanouar/freefall](https://github.com/walidboulanouar/freefall), MIT
 > licensed). Not official or endorsed by upstream. Original `LICENSE` is kept
 > verbatim.
 

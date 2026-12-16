@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="220" viewBox="0 0 960 220" role="img" aria-label="WindowsFall — unofficial Windows edition of Freefall">
+  <defs>
+    <linearGradient id="wf-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B1220"/>
+      <stop offset="55%" stop-color="#131E33"/>
+      <stop offset="100%" stop-color="#1E3A8A"/>
+    </linearGradient>
+    <linearGradient id="wf-tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1D4ED8"/>
+      <stop offset="100%" stop-color="#1E3A8A"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="220" rx="14" fill="url(#wf-bg)"/>
+  <circle cx="880" cy="40" r="140" fill="#60A5FA" opacity="0.08"/>
+  <circle cx="820" cy="195" r="120" fill="#3B82F6" opacity="0.10"/>
+  <!-- Original mark: falling cursor arrow + 3-dot trail -->
+  <rect x="64" y="54" width="112" height="112" rx="24" fill="url(#wf-tile)" stroke="#FFFFFF" stroke-width="5"/>
+  <circle cx="89" cy="79" r="4.5" fill="#FFFFFF" opacity="0.54"/>
+  <circle cx="101" cy="91" r="6" fill="#FFFFFF" opacity="0.78"/>
+  <circle cx="114" cy="104" r="7.5" fill="#FFFFFF"/>
+  <polygon points="152,142 139,100 124,114 110,129" fill="#FFFFFF"/>
+  <!-- Typography -->
+  <text x="208" y="108" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, sans-serif" font-size="52" font-weight="700" fill="#FFFFFF" letter-spacing="-0.5">WindowsFall</text>
+  <text x="210" y="142" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, sans-serif" font-size="18" font-weight="500" fill="#93C5FD">Unofficial Windows edition of Freefall by walidboulanouar</text>
+  <text x="210" y="168" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, sans-serif" font-size="14" font-weight="400" fill="#CBD5E1">Windows 10 (21H2+) &amp; Windows 11 · Pure native Rust · MIT licensed</text>
+  <rect x="0" y="214" width="960" height="6" rx="3" fill="#1D4ED8"/>
+</svg>

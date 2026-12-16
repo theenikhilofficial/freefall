@@ -19,8 +19,20 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of WindowsFall is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
+    <!-- Original Cobalt blue-and-white falling-cursor app icon and WiX UI bitmaps.
+         NOTE: enable <ui:WixUI Id="WixUI_InstallDir" /> with WixToolset.UI.wixext
+         in M13 when WiX 5 builds on a clean VM. -->
+    <Icon Id="WindowsFallIcon" SourceFile="assets\windowsfall.ico" />
+    <Property Id="ARPPRODUCTICON" Value="WindowsFallIcon" />
+    <WixVariable Id="WixUIBannerBmp" Value="assets\banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="assets\dialog.bmp" />
+    <WixVariable Id="WixUILicenseRtf" Value="assets\license.rtf" />
+
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="WindowsFall" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="WindowsFallMenu" Name="WindowsFall" />
     </StandardDirectory>
 
     <!-- Everything build-msi.ps1 staged: bin\, brain\, windowsfall-brain.cmd, LICENSE.txt. -->
@@ -32,9 +44,22 @@
       <Environment Id="WindowsFallPath" Name="PATH" Value="[INSTALLFOLDER]bin" Permanent="no" Part="last" Action="set" System="yes" />
     </Component>
 
+    <Component Id="StartMenuShortcut" Directory="WindowsFallMenu" Guid="914E9B0E-55AD-4D32-A9C7-B62E60916F1B">
+      <Shortcut
+          Id="WindowsFallTrayShortcut"
+          Name="WindowsFall"
+          Description="WindowsFall — unofficial Windows edition of Freefall (MIT)"
+          Target="[INSTALLFOLDER]bin\windowsfall.exe"
+          Arguments="tray"
+          Icon="WindowsFallIcon" />
+      <RemoveFolder Id="RemoveWindowsFallMenu" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\WindowsFall" Name="ShortcutInstalled" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
     <Feature Id="Main" Title="WindowsFall" Level="1">
       <ComponentGroupRef Id="Staged" />
       <ComponentRef Id="PathEntry" />
+      <ComponentRef Id="StartMenuShortcut" />
     </Feature>
   </Package>
 </Wix>
