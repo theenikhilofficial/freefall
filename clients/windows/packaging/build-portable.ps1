@@ -94,6 +94,39 @@ if ($LASTEXITCODE -ne 0) { throw "bundled brain import check failed" }
 
 Copy-Item (Join-Path $PSScriptRoot "windowsfall-brain.cmd") $Stage
 Copy-Item (Join-Path $Root "LICENSE") (Join-Path $Stage "LICENSE.txt")
+
+# Third-party notices: CPython license + every bundled package license/metadata
+$Notices = New-Object System.Text.StringBuilder
+[void]$Notices.AppendLine("WindowsFall Third-Party Notices")
+[void]$Notices.AppendLine("================================")
+[void]$Notices.AppendLine("WindowsFall is an unofficial Windows edition of Freefall (MIT, walidboulanouar/freefall).")
+[void]$Notices.AppendLine("Below are licenses for the bundled CPython runtime and Python packages.")
+[void]$Notices.AppendLine("")
+$PyLic = Join-Path $BasePythonDir "LICENSE.txt"
+if (Test-Path $PyLic) {
+  [void]$Notices.AppendLine("--- CPython Runtime ---")
+  [void]$Notices.AppendLine((Get-Content $PyLic -Raw))
+}
+Get-ChildItem -Path $SiteDest -Directory -Filter "*.dist-info" | Sort-Object Name | ForEach-Object {
+  $pkg = $_.Name -replace '\.dist-info$', ''
+  [void]$Notices.AppendLine("--- $pkg ---")
+  $lics = @(Get-ChildItem -Path $_.FullName -Recurse -File | Where-Object { $_.Name -match '^(LICENSE|LICENCE|COPYING|NOTICE|AUTHOR)' })
+  if ($lics.Count -gt 0) {
+    foreach ($lf in $lics) {
+      [void]$Notices.AppendLine((Get-Content $lf.FullName -Raw))
+    }
+  } else {
+    $meta = Join-Path $_.FullName "METADATA"
+    if (Test-Path $meta) {
+      Get-Content $meta | Where-Object { $_ -match '^(Name|Version|License|License-Expression|Classifier: License)' } | ForEach-Object {
+        [void]$Notices.AppendLine($_)
+      }
+    }
+  }
+  [void]$Notices.AppendLine("")
+}
+[System.IO.File]::WriteAllText((Join-Path $Stage "THIRD-PARTY-NOTICES.txt"), $Notices.ToString(), [System.Text.UTF8Encoding]::new($false))
+
 $Readme = @"
 WindowsFall (Portable x64)
 ==========================
