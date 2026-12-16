@@ -12,7 +12,7 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect,
+    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
@@ -206,6 +206,71 @@ pub fn windows() -> Vec<(isize, WindowInfo)> {
     winlist::window_infos(&raw_windows(), &start_time)
 }
 
+/// Open desktop application window suitable for Background mode targeting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectableApp {
+    pub binding: freefall_client_core::privacy::TargetBinding,
+    pub exe_name: String,
+    pub title: String,
+}
+
+impl SelectableApp {
+    pub fn display_label(&self) -> String {
+        let trimmed = self.title.trim();
+        let short = if trimmed.chars().count() > 48 {
+            let head: String = trimmed.chars().take(45).collect();
+            format!("{head}...")
+        } else {
+            trimmed.to_string()
+        };
+        format!("{short} ({})", self.exe_name)
+    }
+}
+
+/// Read the title text of a top-level window (empty if unavailable).
+pub fn window_title(h: HWND) -> String {
+    let mut buf = [0u16; 256];
+    // SAFETY: valid buffer passed to GetWindowTextW; returns copied char count without NUL.
+    let n = unsafe { GetWindowTextW(h, &mut buf) };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n as usize]).trim().to_string()
+}
+
+/// Visible, non-elevated, selectable desktop apps for the Background-mode picker.
+/// Excludes WindowsFall itself, elevated/protected processes, empty titles, and desktop shell chrome.
+pub fn list_selectable_apps() -> Vec<SelectableApp> {
+    let me = std::process::id();
+    let mut seen_pids = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (raw_hwnd, info) in windows() {
+        if !info.on_screen || info.owner.pid == me || !seen_pids.insert(info.owner.pid) {
+            continue;
+        }
+        let title = window_title(hwnd(raw_hwnd));
+        if title.is_empty() || title.eq_ignore_ascii_case("Program Manager") {
+            continue;
+        }
+        let Some(img) = image_path(info.owner.pid) else {
+            continue;
+        };
+        if winlist::exe_matches(&img, "windowsfall") || winlist::is_frame_host_image(&img) {
+            continue;
+        }
+        let exe_name = img.rsplit(['\\', '/']).next().unwrap_or(&img).to_string();
+        out.push(SelectableApp {
+            binding: info.owner,
+            exe_name,
+            title,
+        });
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    out
+}
+
 /// The real process probe for the frame guard.
 pub struct WinProbe;
 
@@ -247,5 +312,13 @@ mod tests {
         {
             assert_eq!(owner_of(hwnd(w.hwnd)), (w.pid, w.hwnd));
         }
+    }
+
+    #[test]
+    fn list_selectable_apps_excludes_self_and_is_bounded() {
+        let me = std::process::id();
+        let apps = list_selectable_apps();
+        assert!(apps.len() <= 64);
+        assert!(!apps.iter().any(|a| a.binding.pid == me));
     }
 }

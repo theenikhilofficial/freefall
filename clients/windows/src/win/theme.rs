@@ -5,6 +5,7 @@
 //! literals; all token values live in `freefall_client_core::theme`.
 
 use freefall_client_core::theme::{AccessibilityFlags, ColorScheme, Palette, Rgb};
+use windows::Win32::Foundation::COLORREF;
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW,
     COLOR_WINDOWTEXT, GetSysColor, SYS_COLOR_INDEX,
@@ -82,4 +83,9 @@ pub fn active_palette(preferred: ColorScheme) -> (Palette, AccessibilityFlags) {
         Palette::light()
     };
     (palette, flags)
+}
+
+/// Convert a core design-token [`Rgb`] into a Win32 [`COLORREF`].
+pub const fn colorref(c: Rgb) -> COLORREF {
+    COLORREF(c.to_colorref())
 }

@@ -2,8 +2,8 @@
 //! loopback startup polling, stdin exit-with-app pipe, Credential Manager env
 //! injection (`KNOWN_KEY_NAMES` only), and redacted rotating `brain.log`.
 
-use std::io::BufReader;
-use std::net::{SocketAddr, TcpStream};
+use std::io::{BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -15,9 +15,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use freefall_client_core::brain::{
     LogRotator, MAX_LOG_LINE_BYTES, PythonLaunch, RestartAction, RestartPolicy, STARTUP_TIMEOUT, append_audio_args,
-    brain_spec, discover_python, explain_startup_failure, loopback_host_port, read_bounded_line,
+    brain_spec, discover_python, explain_startup_failure, loopback_host_port, provider_by_name, read_bounded_line,
 };
-use freefall_client_core::secrets::{KNOWN_KEY_NAMES, KeyStore, SecretValue, child_environment, zero_string};
+use freefall_client_core::secrets::{KNOWN_KEY_NAMES, KeyStore, SecretValue, child_environment, redact, zero_string};
+use freefall_client_core::ui::{
+    KeyTestOutcome, classify_key_test_output, default_model_for_provider, parse_catalog_models_json,
+    parse_ollama_tags_json, provider_needs_key,
+};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -512,6 +516,164 @@ pub enum SupervisorStatus {
     Error(String),
 }
 
+fn find_brain_python() -> Result<PathBuf, String> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    discover_python(&exe_dir, &cwd, "127.0.0.1", 8765, "fake:demo", &|p| p.exists()).map(|l| l.executable)
+}
+
+/// Run one tiny test request (`freefall doctor --ping --ping-spec <spec>`)
+/// using either the unsaved key typed by the user or Credential Manager.
+/// Keys travel solely via child environment variables and are redacted/zeroed.
+pub fn test_provider_key(
+    provider: &str,
+    model: &str,
+    store: &dyn KeyStore,
+    unsaved_key: Option<&str>,
+) -> KeyTestOutcome {
+    if !provider_needs_key(provider) {
+        return KeyTestOutcome::NotRequired("No API key needed for this option.");
+    }
+    let spec_info = provider_by_name(provider);
+    let Some(key_env) = spec_info.key_env else {
+        return KeyTestOutcome::NotRequired("No API key needed for this option.");
+    };
+    let effective_secret = match unsaved_key.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match SecretValue::new(raw) {
+            Ok(v) => Some(v),
+            Err(e) => return KeyTestOutcome::Rejected(format!("Invalid key: {e}")),
+        },
+        None => match store.get(key_env) {
+            Ok(v) => v,
+            Err(e) => return KeyTestOutcome::Rejected(format!("Could not read Credential Manager: {e}")),
+        },
+    };
+    let Some(secret_val) = effective_secret else {
+        return KeyTestOutcome::Rejected("No API key entered or saved yet.".into());
+    };
+
+    let chosen_model = if model.trim().is_empty() {
+        default_model_for_provider(provider).to_string()
+    } else {
+        model.trim().to_string()
+    };
+    let ping_spec = brain_spec(provider, &chosen_model);
+    let python = match find_brain_python() {
+        Ok(p) => p,
+        Err(e) => return KeyTestOutcome::NetworkError(e),
+    };
+
+    let mut secret_copy = secret_val.expose().to_string();
+    let base_env: Vec<(String, String)> = std::env::vars().collect();
+    let keys = vec![(key_env.to_string(), secret_val)];
+    let child_env = child_environment(&base_env, &keys);
+    drop(keys);
+
+    let out = Command::new(&python)
+        .args([
+            "-I",
+            "-B",
+            "-u",
+            "-m",
+            "freefall.cli",
+            "doctor",
+            "--ping",
+            "--ping-spec",
+            &ping_spec,
+        ])
+        .env_clear()
+        .envs(child_env)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .output();
+
+    let result = match out {
+        Ok(output) => {
+            let stdout = redact(&String::from_utf8_lossy(&output.stdout), &[&secret_copy]);
+            let stderr = redact(&String::from_utf8_lossy(&output.stderr), &[&secret_copy]);
+            let ping_slice = stdout.find("Ping (").map_or(stdout.as_str(), |i| &stdout[i..]);
+            let ok = output.status.success() && !ping_slice.contains("FAIL ");
+            classify_key_test_output(ok, ping_slice, &stderr)
+        }
+        Err(e) => KeyTestOutcome::NetworkError(format!("Could not run key check: {e}")),
+    };
+    zero_string(&mut secret_copy);
+    result
+}
+
+/// Fetch OpenRouter or Vercel vision+tool models via `freefall models --json`.
+pub fn fetch_catalog_models(provider: &str, refresh: bool) -> Result<Vec<String>, String> {
+    let spec = provider_by_name(provider);
+    if spec.vendor != "openrouter" && spec.vendor != "vercel" {
+        return Err(
+            "Model list refresh applies to OpenRouter, Vercel, and Local Ollama. For this provider, type a model id directly."
+                .into(),
+        );
+    }
+    let python = find_brain_python()?;
+    let mut args = vec![
+        "-I".to_string(),
+        "-B".into(),
+        "-u".into(),
+        "-m".into(),
+        "freefall.cli".into(),
+        "models".into(),
+        "--provider".into(),
+        spec.vendor.into(),
+        "--vision".into(),
+        "--tools".into(),
+        "--json".into(),
+    ];
+    if refresh {
+        args.push("--refresh".into());
+    }
+    let base_env: Vec<(String, String)> = std::env::vars().collect();
+    let child_env = child_environment(&base_env, &[]);
+    let output = Command::new(&python)
+        .args(&args)
+        .env_clear()
+        .envs(child_env)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Could not query model catalog: {e}"))?;
+    if !output.status.success() {
+        let err = redact(&String::from_utf8_lossy(&output.stderr), &[]);
+        return Err(format!("Model catalog error: {}", err.trim()));
+    }
+    parse_catalog_models_json(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Query locally installed Ollama models from `127.0.0.1:11434/api/tags` (read-only, loopback only).
+pub fn query_ollama_models() -> Result<Vec<String>, String> {
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 11434);
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(600))
+        .map_err(|_| "Ollama is not running on 127.0.0.1:11434.".to_string())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    stream
+        .write_all(b"GET /api/tags HTTP/1.0\r\nHost: 127.0.0.1:11434\r\nConnection: close\r\n\r\n")
+        .map_err(|e| format!("Ollama request error: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .take(256 * 1024)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("Ollama read error: {e}"))?;
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))
+        .ok_or_else(|| "Unexpected response from Ollama.".to_string())?;
+    let status = head.lines().next().unwrap_or_default();
+    if !status.contains(" 200 ") {
+        return Err(format!("Ollama answered {status}"));
+    }
+    parse_ollama_tags_json(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,5 +822,18 @@ mod tests {
             assert!(!log.contains(sample), "brain.log leaked API key: {log}");
         }
         let _ = std::fs::remove_dir_all(log_path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_provider_key_skips_demo_and_rejects_missing_key() {
+        let store = FakeKeyStore::new();
+        assert!(matches!(
+            test_provider_key("Demo", "", &store, None),
+            KeyTestOutcome::NotRequired(_)
+        ));
+        assert!(matches!(
+            test_provider_key("Gemini", "gemini-3.1-flash-lite", &store, None),
+            KeyTestOutcome::Rejected(_)
+        ));
     }
 }
