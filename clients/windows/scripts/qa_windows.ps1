@@ -13,7 +13,8 @@ param(
   [string] $Exe = "C:\ft\release\windowsfall.exe",
   [string] $Python = "D:\wf\.venv\Scripts\python.exe",
   [string] $RepoRoot = "D:\wf",
-  [switch] $SkipTray
+  [switch] $SkipTray,
+  [switch] $LiveOpen
 )
 
 $ErrorActionPreference = "Stop"
@@ -239,33 +240,51 @@ async def run():
 asyncio.run(run())
 '@ | Set-Content -Path $openPy -Encoding UTF8
 
-$openTargets = @(
-  "Notepad", "Calculator", "File Explorer", "Downloads", "Paint", "Settings",
-  "PowerShell", "Windows Terminal", "Task Manager", "Microsoft Edge", "Chrome",
-  "Firefox", "Word", "Excel", "https://example.com", "mailto:qa-test@example.com",
-  "NoSuchAppXYZ123"
+$openCases = @(
+  @{ name = "Notepad";                    kind = "app" },
+  @{ name = "Calculator";                 kind = "app" },
+  @{ name = "File Explorer";              kind = "app" },
+  @{ name = "Downloads";                  kind = "folder" },
+  @{ name = "Paint";                      kind = "app" },
+  @{ name = "Settings";                   kind = "url" },
+  @{ name = "PowerShell";                 kind = "not_allowed" },
+  @{ name = "Windows Terminal";           kind = "app" },
+  @{ name = "Task Manager";               kind = "elevated" },
+  @{ name = "Microsoft Edge";             kind = "app" },
+  @{ name = "Chrome";                     kind = "app" },
+  @{ name = "Firefox";                    kind = "missing" },
+  @{ name = "Word";                       kind = "missing" },
+  @{ name = "Excel";                      kind = "missing" },
+  @{ name = "https://example.com";        kind = "url" },
+  @{ name = "mailto:qa-test@example.com"; kind = "url" },
+  @{ name = "NoSuchAppXYZ123";            kind = "missing" }
 )
-$cCmds = @()
-for ($i = 0; $i -lt $openTargets.Count; $i++) {
-  $cCmds += @{ id = ("c_open_{0:D2}" -f ($i + 1)); line = ('open "{0}"' -f $openTargets[$i]) }
+if ($LiveOpen) {
+  Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class WfQaWin { [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l); }' -ErrorAction SilentlyContinue
 }
-$cCmdsFile = Join-Path $OutDir "c-cmds.json"
-Set-Content -Path $cCmdsFile -Value (ConvertTo-Json -Compress $cCmds) -Encoding UTF8
-$drWire = (& $Python $openPy $Exe "dry-run" "--mode" "dry-run" $cCmdsFile | ConvertFrom-Json)
-$bgWire = (& $Python $openPy $Exe "background" "--mode" "background" "--private" "Notepad" $cCmdsFile | ConvertFrom-Json)
-$drMap = @{}; foreach ($x in $drWire.results) { $drMap[$x.cmd_id] = $x }
-$bgMap = @{}; foreach ($x in $bgWire.results) { $bgMap[$x.cmd_id] = $x }
-for ($i = 0; $i -lt $openTargets.Count; $i++) {
-  $cid = ("c_open_{0:D2}" -f ($i + 1))
-  $t = $openTargets[$i]
-  $drRes = $drMap[$cid]
-  $bgRes = $bgMap[$cid]
-  $drOk = ($drRes -and $drRes.ok -eq $true -and $drRes.observed.via -eq "dry-run")
-  $bgErr = if ($bgRes -and $bgRes.error) { [string]$bgRes.error } else { "" }
-  $bgExpectedRefusal = ($bgErr -eq "bad_command: this client cannot open apps or folders yet" -or $bgErr -eq "off_target_app")
-  $status = if ($drOk -and $bgExpectedRefusal) { "BLOCKED" } else { "FAIL" }
-  $actual = "dry-run=$(if ($drOk) {'planned'} else {'fail'}); bg=$bgErr"
-  Add-Row ("C-{0:D2}" -f ($i + 1)) "C" "text" "dry-run+bg" "open `"$t`"" "dry-run plans open; real launch awaits ShellExecuteExW" $actual $status ([math]::Round($drWire.ms / $openTargets.Count, 2)) "clients/core/src/session.rs:487 (no ShellExecuteExW yet)"
+for ($i = 0; $i -lt $openCases.Count; $i++) {
+  $t = $openCases[$i].name
+  $kind = $openCases[$i].kind
+  $mode = if ($LiveOpen -and $kind -ne "elevated") { "background" } else { "dry-run" }
+  $r = Run-Client ("open `"$t`" --mode $mode")
+  $out = ($r.Stdout + " " + $r.Stderr).Trim()
+  if ($LiveOpen -and $out -match 'hwnd=Some\((\d+)\)') {
+    $openedHwnd = [int64]$Matches[1]
+    [void][WfQaWin]::PostMessage([IntPtr]$openedHwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 150
+  }
+  $st = if (-not $LiveOpen) {
+    if ($kind -eq "missing" -or $kind -eq "not_allowed") {
+      if ($r.ExitCode -ne 0 -and $out -match 'open_not_found:') { "PASS" } else { "FAIL" }
+    } elseif ($r.ExitCode -eq 0 -and $out -match 'via=dry-run') { "PASS" } else { "FAIL" }
+  } elseif ($kind -eq "elevated") {
+    "BLOCKED"
+  } elseif ($kind -eq "missing" -or $kind -eq "not_allowed") {
+    if ($r.ExitCode -ne 0 -and $out -match 'open_not_found:|open_refused:') { "PASS" } else { "FAIL" }
+  } else {
+    if ($r.ExitCode -eq 0 -and $out -match 'via=shellexec') { "PASS" } else { "FAIL" }
+  }
+  Add-Row ("C-{0:D2}" -f ($i + 1)) "C" "open-cli" $mode "open `"$t`"" "trusted open or clean refusal <= 3s" "rc=$($r.ExitCode)" $st $r.Ms ($out -replace '\r?\n', ' | ')
 }
 
 # --- Group E: Guide mode safety + secret grep ---

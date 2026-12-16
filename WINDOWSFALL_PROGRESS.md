@@ -5,7 +5,7 @@
 - **Last updated:** 2026-12-16
 - **Repo root:** `D:\wf` (fork `https://github.com/theenikhilofficial/freefall.git`, upstream `https://github.com/walidboulanouar/freefall.git`)
 - **Active branch:** `windowsfall` (branched from `main` at `7709dd5`, tracking `origin/windowsfall`, re-authored to `237396861+theenikhilofficial@users.noreply.github.com`)
-- **Current milestone:** **Prompt Blue Steps 0–4 complete (Cobalt theme, guard test, tray icons, `.ico`, WiX assets, README banner, theme-acceptance rows) + M3 vs HEAD hook check** — **STOPPED** awaiting user `"next"` / sync option (1, 2, or 3).
+- **Current milestone:** **Upstream sync Option 1 locked + safe `ShellExecuteExW` `open` launcher complete (`170/170` workspace tests)** — **STOPPED** awaiting user approval of the single-pass `e2e_windows.rs:361` diff and `"next"` before M5.
 - **Toolchain verified on this PC (Windows 11 Home Single Language `10.0.26300`, x64):**
   - `git version 2.56.1.windows.2` (`C:\Program Files\Git\cmd\git.exe`)
   - `rustup 1.29.3`, `rustc 1.100.1`, `cargo 1.100.1`, `clippy 0.1.100`, `rustfmt 1.11.0-stable` (`stable-x86_64-pc-windows-msvc`; no `rust-toolchain` file in repo, satisfies `>= 1.85`)
@@ -261,8 +261,25 @@
   - `47cc372` — 12 Theme Acceptance rows (`T1`–`T12`) added to `WINDOWSFALL_PLAN.md` §10 and `WINDOWSFALL_ACCEPTANCE.md` (real L/D/HC `--shot`/`--self-test` screenshots required before marking done).
 - **Zero edits** to `app/`, `src/freefall/`, or `protocol/`. `SKYDIVE_HITS=0` across all new/edited files.
 
+## Upstream Sync Decision (LOCKED: Option 1)
+- **Chosen:** **Option 1** — keep base `7709dd5`, merge later (zero churn before M5–M6; all commits stay intact).
+- **Mandatory checkpoints:** re-run the upstream sync review **before M7** and **before M13**.
+- **Verified upstream `open` check:** `git diff 7709dd5 upstream/main -- clients/windows clients/core` contains **zero** Windows `open` / `ShellExecute` launcher (only Python `src/freefall/open_links.py` and macOS `app/Sources/FreefallCore/OpenTarget.swift`).
+
+## Input-Device Check (Hook E2E follow-up)
+- Active HID mouse devices: `HID\GXTP5100&COL01\5&52A7AED&0&0000` (Goodix precision **touchpad**) and `HID\VID_32C2&PID_0066&MI_01&COL01\7&2002D5A1&0&0000` (external **mouse**).
+- Suspect remote/recording/mouse/macro processes: **none** running.
+- 10 s raw hook probe with no hand contact: **0** phantom/injected mouse events (only the 8 real `SendInput` Esc events from `cdfc301`, flagged `injected`, `flags=0x10`/`0x90`). Single-pass partition diff for `e2e_windows.rs:361` proposed — **not committed** awaiting user OK.
+
+## Safe `open` Launcher (COMPLETE — first P1 item)
+- **Commits:**
+  - `08aed97` — `clients/core/src/open.rs` (allowed schemes `https`/`http`/`mailto`/`ms-settings`, strict rejection of `file:`/`javascript:`/`data:`/custom schemes/UNC/raw paths/scripts/args, alias table, `KnownFolder`, `OpenSources`, `wait_for_new_window`), `backend.rs` (`Opener`/`OpenOutcome`/`UnsupportedOpener`), `session.rs`, `fakes.rs`, `linux/src/lib.rs`.
+  - `07b7baa` — `clients/windows/src/win/open.rs` (`HKCU`/`HKLM` `App Paths`, Start Menu `.lnk` bounded walk, `shell:AppsFolder` AUMID enumeration, `SHGetKnownFolderPath`, `ShellExecuteExW` with `SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI`, never `cmd.exe`/`PowerShell`/`runas`, `SW_SHOWNOACTIVATE` in Background mode, `ApplicationFrameHost` re-attribution via `probe::owner_of`, `3 s` total cap), `win/mod.rs`, `windowsfall open <name|url> --mode ...` CLI.
+- **Verification (`07b7baa`):** `FMT_RC=0`, `CLIPPY_RC=0`, **`170/170`** workspace tests (`53` core + `6` `brain_e2e` + `17` `session_fake` + `3` `spec` + `27` linux + `61` windows [`2` ignored: `export_brand_assets`, `real_windows_open_matrix`] + `1` `brain_platform` + `2` `theme_guard`), `DENY_RC=0`, `PROTO_RC=0` (`10 passed in 0.99s`).
+- **Live `qa_windows.ps1 -LiveOpen -SkipTray` (Group C, closing only newly opened `hwnd`s):** **`13 PASS / 3 FAIL / 1 BLOCKED`** (`C-01` Notepad `920 ms`, `C-02` Calculator `615 ms`, `C-03` File Explorer `525 ms`, `C-04` Downloads `594 ms`, `C-07` PowerShell refused `731 ms`, `C-08` Windows Terminal `968 ms`, `C-09` Task Manager `BLOCKED` elevated, `C-10` Edge `452 ms`, `C-11` Chrome `610 ms`, `C-12`–`C-14` Firefox/Word/Excel `open_not_found`, `C-15` `https://example.com` `873 ms`, `C-17` `NoSuchAppXYZ123` `447 ms`; `FAIL`: `C-05` Paint `3103 ms`, `C-06` Settings `3106 ms` [`SystemSettings` already running with `MainWindowHandle=0`], `C-16` `mailto:` `3145 ms` — all clean `open_timeout` within ~`3.1 s`).
+- Also verified via `windowsfall.exe open`: `file:`, `javascript:`, `data:`, `\\server\share`, `script.bat`, `notepad --new-window`, `mailto:...?attachment=secret` all refused (`rc=1`, `24–1530 ms`); `--mode dry-run` returns `ok via=dry-run`; `--mode guide` returns `bad_command: guide mode never acts`. `real_windows_open_matrix` also opened Explorer on a throwaway temp folder (`410 ms`).
+
 ## Next step
-**STOP — awaiting user `"next"` and decision on:**
-1. Proposed tolerance-aware diff for `e2e_windows.rs:361` (shown in report; not committed).
-2. Upstream `v0.2.0` sync option (1, 2, or 3) from `WINDOWSFALL_PLAN.md` §9 (before `ShellExecuteExW` `open` launcher or M5).
-3. What remains for M7–M10: companion cursor/flight/ripple/rings/shimmer overlay (`T1`, `T9`, `T10`), draw overlay + `draw.event` + `clamp_draw_color` (`T2`), popover/onboarding/settings/answer card/about (`T4`–`T6`, `T8`, `T11`), Drive mode consent + indigo confirmation pill (`T3`).
+**STOP — awaiting user `"next"` and approval of the single-pass `e2e_windows.rs:361` diff.** Do **not** start M5 until approved.
+- Remember sync checkpoints: re-run upstream sync review **before M7** and **before M13**.
+- What remains for M7–M10: companion cursor/flight/ripple/rings/shimmer overlay (`T1`, `T9`, `T10`), draw overlay + `draw.event` + `clamp_draw_color` (`T2`), popover/onboarding/settings/answer card/about (`T4`–`T6`, `T8`, `T11`), Drive mode consent + indigo confirmation pill (`T3`).
