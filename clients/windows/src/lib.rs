@@ -159,7 +159,21 @@ fn run_tray_cli(args: &[String]) -> i32 {
         }
     };
 
-    let monitor = match win::monitor::Monitor::start() {
+    let requested_ptt = match freefall_client_core::ptt::PttBinding::parse(&settings.ptt_shortcut) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("invalid ptt_shortcut: {e}");
+            return 2;
+        }
+    };
+    let ptt_check = win::monitor::detect_ptt_conflicts(requested_ptt);
+    for w in &ptt_check.warnings {
+        eprintln!("ptt warning: {w}");
+    }
+    let effective_ptt = ptt_check.effective;
+    eprintln!("ptt active: {}", effective_ptt.display());
+
+    let monitor = match win::monitor::Monitor::start_with_ptt(effective_ptt) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("{e}");
@@ -167,16 +181,19 @@ fn run_tray_cli(args: &[String]) -> i32 {
         }
     };
     let stop_event = monitor.stop_event();
+    let wake_event = monitor.wake_event();
     let stop_req = Arc::new(AtomicBool::new(false));
     let quit_req = Arc::new(AtomicBool::new(false));
     let wake = Arc::new((Mutex::new(false), Condvar::new()));
 
     let stop_ev1 = Arc::clone(&stop_event);
+    let wake_ev1 = Arc::clone(&wake_event);
     let stop_req1 = Arc::clone(&stop_req);
     let wake1 = Arc::clone(&wake);
     let on_stop = move || {
         stop_req1.store(true, Ordering::SeqCst);
         stop_ev1.signal();
+        wake_ev1.signal();
         let (lock, cv) = &*wake1;
         if let Ok(mut g) = lock.lock() {
             *g = true;
@@ -185,11 +202,13 @@ fn run_tray_cli(args: &[String]) -> i32 {
     };
 
     let stop_ev2 = Arc::clone(&stop_event);
+    let wake_ev2 = Arc::clone(&wake_event);
     let quit_req2 = Arc::clone(&quit_req);
     let wake2 = Arc::clone(&wake);
     let on_quit = move || {
         quit_req2.store(true, Ordering::SeqCst);
         stop_ev2.signal();
+        wake_ev2.signal();
         let (lock, cv) = &*wake2;
         if let Ok(mut g) = lock.lock() {
             *g = true;
@@ -204,23 +223,45 @@ fn run_tray_cli(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let idle_detail = Arc::new(Mutex::new("starting brain".to_string()));
     let tray_status = Arc::clone(&tray);
+    let detail_status = Arc::clone(&idle_detail);
     let mut supervisor = Some(win::brain::BrainSupervisor::start(
         brain_cfg,
         Arc::new(win::secrets::CredentialStore),
         move |status| match status {
             win::brain::SupervisorStatus::Running { port, .. } => {
-                tray_status.set_state(TrayState::Idle, format!("brain ready on :{port}"));
+                let d = format!("brain ready on :{port}");
+                if let Ok(mut g) = detail_status.lock() {
+                    *g = d.clone();
+                }
+                tray_status.set_state(TrayState::Idle, d);
             }
             win::brain::SupervisorStatus::ExternalRunning(msg) => {
+                if let Ok(mut g) = detail_status.lock() {
+                    *g = msg.clone();
+                }
                 tray_status.set_state(TrayState::Idle, msg);
             }
             win::brain::SupervisorStatus::Error(msg) => {
+                if let Ok(mut g) = detail_status.lock() {
+                    *g = msg.clone();
+                }
                 tray_status.set_state(TrayState::Paused, msg);
             }
         },
     ));
 
+    struct LogOnlyEscStub;
+    impl freefall_client_core::ptt::SingleEscHandler for LogOnlyEscStub {
+        fn clear_drawings(&mut self) {
+            eprintln!("single-esc: clear drawings (stub)");
+        }
+        fn stop_speech(&mut self) {
+            eprintln!("single-esc: stop speech (stub)");
+        }
+    }
+    let mut esc_stub = LogOnlyEscStub;
     let mut paused = false;
     loop {
         if quit_req.load(Ordering::SeqCst) {
@@ -234,13 +275,25 @@ fn run_tray_cli(args: &[String]) -> i32 {
             tray.set_state(TrayState::Paused, "stopped");
             continue;
         }
+        if monitor.take_single_esc_count() > 0 {
+            freefall_client_core::ptt::handle_single_esc(&mut esc_stub);
+        }
+        let ptt_flags = monitor.poll_ptt();
+        if !paused && ptt_flags != 0 {
+            if monitor.is_ptt_held() {
+                tray.set_state(TrayState::Listening, "push-to-talk");
+            } else {
+                let d = idle_detail.lock().map(|g| g.clone()).unwrap_or_default();
+                tray.set_state(TrayState::Idle, d);
+            }
+        }
         if paused {
             let (lock, cv) = &*wake;
             if let Ok(g) = lock.lock() {
                 let _ = cv.wait_timeout(g, Duration::from_secs(1));
             }
         } else {
-            let _ = monitor.wait_for_stop(Duration::from_secs(1));
+            let _ = monitor.wait_for_wake(Duration::from_secs(1));
         }
     }
     if let Some(mut sup) = supervisor.take() {

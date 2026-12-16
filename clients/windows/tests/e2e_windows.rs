@@ -428,3 +428,135 @@ fn drive_holds_are_tracked_released_and_kept_on_the_target() {
     );
     assert!(b.input.held().is_empty(), "nothing went down");
 }
+
+/// Real-Windows M4 hook proof (requires mouse and keyboard kept still):
+/// verifies PTT down/up, agent-tagged keys ignored, single-Esc atomic signal,
+/// Esc-twice kill while our spawned brain process is suspended, and reports
+/// the maximum hook callback duration in nanoseconds.
+#[test]
+fn ptt_and_double_esc_work_while_brain_is_suspended() {
+    if !enabled() {
+        return;
+    }
+    use freefall_client_core::ptt::PttBinding;
+    use freefall_client_core::secrets::FakeKeyStore;
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows::Win32::System::Threading::{OpenThread, SuspendThread, THREAD_SUSPEND_RESUME};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_ESCAPE,
+        VK_LCONTROL, VK_SPACE,
+    };
+    use windowsfall::hooks::{PTT_FLAG_DOWN, PTT_FLAG_UP};
+
+    let send_vk = |vk: u16, up: bool, extra: usize| {
+        let input = [INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk),
+                    wScan: 0,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                    time: 0,
+                    dwExtraInfo: extra,
+                },
+            },
+        }];
+        // SAFETY: one initialized keyboard INPUT record.
+        unsafe { SendInput(&input, size_of::<INPUT>() as i32) };
+        std::thread::sleep(Duration::from_millis(40));
+    };
+
+    // Start and suspend ONLY our own spawned brain child on an ephemeral port.
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let log_dir = repo().join(".scratch").join("m4-hook-brain");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let cfg = win::brain::BrainConfig {
+        brain_url: format!("ws://127.0.0.1:{port}/v1/session"),
+        provider: "Demo".into(),
+        model: String::new(),
+        startup_timeout: Duration::from_secs(20),
+        log_path: log_dir.join("brain.log"),
+    };
+    let mut mgr = win::brain::BrainManager::new(cfg);
+    let stop_flag = AtomicBool::new(false);
+    let pid = match mgr.start_once(&FakeKeyStore::new(), &stop_flag).unwrap() {
+        win::brain::StartOutcome::Started { pid, .. } => pid,
+        other => panic!("expected Started, got {other:?}"),
+    };
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).unwrap();
+        let mut entry = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        if Thread32First(snap, &mut entry).is_ok() {
+            loop {
+                if entry.th32OwnerProcessID == pid
+                    && let Ok(th) = OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID)
+                {
+                    let _ = SuspendThread(th);
+                    let _ = CloseHandle(th);
+                }
+                if Thread32Next(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+
+    let monitor = win::monitor::Monitor::start_with_ptt(PttBinding::default_binding()).unwrap();
+    let ours = windowsfall::keys::EXTRA_INFO;
+
+    // 1. Tagged Ctrl+Space must be ignored.
+    send_vk(VK_LCONTROL.0, false, ours);
+    send_vk(VK_SPACE.0, false, ours);
+    send_vk(VK_SPACE.0, true, ours);
+    send_vk(VK_LCONTROL.0, true, ours);
+    assert_eq!(monitor.poll_ptt(), 0, "agent-tagged Ctrl+Space must not trigger PTT");
+
+    // 2. Untagged Ctrl+Space must trigger PTT Down then Up.
+    send_vk(VK_LCONTROL.0, false, 0);
+    send_vk(VK_SPACE.0, false, 0);
+    assert!(monitor.is_ptt_held(), "PTT must be held after Ctrl+Space down");
+    send_vk(VK_SPACE.0, true, 0);
+    send_vk(VK_LCONTROL.0, true, 0);
+    assert!(!monitor.is_ptt_held(), "PTT must release after Space up");
+    let flags = monitor.poll_ptt();
+    assert_eq!(flags & (PTT_FLAG_DOWN | PTT_FLAG_UP), PTT_FLAG_DOWN | PTT_FLAG_UP);
+
+    // 3. Single Esc bumps atomic count; second Esc within 1 s stops everything even with suspended brain.
+    send_vk(VK_ESCAPE.0, false, 0);
+    send_vk(VK_ESCAPE.0, true, 0);
+    assert_eq!(
+        monitor.take_single_esc_count(),
+        1,
+        "first Esc must bump single-Esc counter"
+    );
+    assert!(!monitor.is_stopped());
+
+    let t0 = Instant::now();
+    send_vk(VK_ESCAPE.0, false, 0);
+    send_vk(VK_ESCAPE.0, true, 0);
+    assert!(
+        monitor.wait_for_stop(Duration::from_secs(1)),
+        "Esc twice must signal stop within 1 s even while brain is suspended"
+    );
+    let stop_ms = t0.elapsed().as_millis();
+    let max_cb_ns = monitor.max_callback_ns();
+    mgr.stop();
+    let total_stop_ms = t0.elapsed().as_millis();
+    eprintln!(
+        "m4 hook proof: signal_ms={stop_ms} total_brain_stop_ms={total_stop_ms} max_callback_ns={max_cb_ns} ({:.3} us)",
+        max_cb_ns as f64 / 1000.0
+    );
+    assert!(
+        total_stop_ms < 1_000,
+        "Esc-twice + stopping suspended brain took {total_stop_ms} ms"
+    );
+}

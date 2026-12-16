@@ -10,8 +10,9 @@
 //! window messages that never pass through these hooks.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 
+use freefall_client_core::ptt::{PTT_MAX_HOLD_MS, PttBinding, PttEvent, PttStep, modifier_bit};
 use freefall_client_core::safety::{EVENT_TAG, UserEvent, UserEventKind};
 
 /// Window for two Esc presses to stop everything (matches core `KillSwitch`).
@@ -73,6 +74,177 @@ impl AtomicKillSwitch {
     pub fn reset(&self) {
         self.last_escape_ms.store(NO_ESCAPE_MS, Ordering::Release);
         self.stopped.store(false, Ordering::Release);
+    }
+}
+
+pub const PTT_FLAG_DOWN: u8 = 0b0001;
+pub const PTT_FLAG_UP: u8 = 0b0010;
+pub const PTT_FLAG_TIMEOUT: u8 = 0b0100;
+pub const PTT_FLAG_FOCUS_LOST: u8 = 0b1000;
+
+/// Lock-free, allocation-free PTT detector evaluated directly inside
+/// `WH_KEYBOARD_LL`. Mirrors [`freefall_client_core::ptt::PttStateMachine`].
+pub struct AtomicPttDetector {
+    enabled: AtomicBool,
+    target_vk: AtomicU16,
+    target_mods: AtomicU8,
+    mods_down: AtomicU8,
+    held: AtomicBool,
+    pressed_at_ms: AtomicU64,
+    pending: AtomicU8,
+}
+
+impl Default for AtomicPttDetector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AtomicPttDetector {
+    pub const fn new() -> Self {
+        AtomicPttDetector {
+            enabled: AtomicBool::new(false),
+            target_vk: AtomicU16::new(0),
+            target_mods: AtomicU8::new(0),
+            mods_down: AtomicU8::new(0),
+            held: AtomicBool::new(false),
+            pressed_at_ms: AtomicU64::new(0),
+            pending: AtomicU8::new(0),
+        }
+    }
+
+    pub fn configure(&self, binding: Option<PttBinding>) {
+        self.mods_down.store(0, Ordering::Release);
+        self.held.store(false, Ordering::Release);
+        self.pressed_at_ms.store(0, Ordering::Release);
+        self.pending.store(0, Ordering::Release);
+        match binding {
+            Some(b) => {
+                self.target_vk.store(b.vk, Ordering::Release);
+                self.target_mods.store(b.mods, Ordering::Release);
+                self.enabled.store(true, Ordering::Release);
+            }
+            None => {
+                self.enabled.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.held.load(Ordering::Acquire)
+    }
+
+    pub fn on_key(&self, wparam: u32, vk: u32, extra: usize, now_ms: u64) -> PttStep {
+        if !self.enabled.load(Ordering::Acquire) {
+            return PttStep {
+                event: None,
+                swallow: false,
+            };
+        }
+        if extra as i64 == EVENT_TAG {
+            return PttStep {
+                event: None,
+                swallow: false,
+            };
+        }
+        let is_down = match wparam {
+            WM_KEYDOWN | WM_SYSKEYDOWN => true,
+            WM_KEYUP | WM_SYSKEYUP => false,
+            _ => {
+                return PttStep {
+                    event: None,
+                    swallow: false,
+                };
+            }
+        };
+        let vk16 = vk as u16;
+        let mod_bit = modifier_bit(vk16);
+        let need_mods = self.target_mods.load(Ordering::Acquire);
+        if mod_bit != 0 {
+            if is_down {
+                self.mods_down.fetch_or(mod_bit, Ordering::AcqRel);
+                return PttStep {
+                    event: None,
+                    swallow: false,
+                };
+            }
+            self.mods_down.fetch_and(!mod_bit, Ordering::AcqRel);
+            if (need_mods & mod_bit) != 0 && self.held.swap(false, Ordering::AcqRel) {
+                self.pending.fetch_or(PTT_FLAG_UP, Ordering::Release);
+                return PttStep {
+                    event: Some(PttEvent::Up),
+                    swallow: false,
+                };
+            }
+            return PttStep {
+                event: None,
+                swallow: false,
+            };
+        }
+        if vk16 != self.target_vk.load(Ordering::Acquire) {
+            return PttStep {
+                event: None,
+                swallow: false,
+            };
+        }
+        if is_down {
+            if self.held.load(Ordering::Acquire) {
+                return PttStep {
+                    event: None,
+                    swallow: true,
+                };
+            }
+            if self.mods_down.load(Ordering::Acquire) == need_mods {
+                self.pressed_at_ms.store(now_ms, Ordering::Release);
+                self.held.store(true, Ordering::Release);
+                self.pending.fetch_or(PTT_FLAG_DOWN, Ordering::Release);
+                return PttStep {
+                    event: Some(PttEvent::Down),
+                    swallow: true,
+                };
+            }
+            PttStep {
+                event: None,
+                swallow: false,
+            }
+        } else if self.held.swap(false, Ordering::AcqRel) {
+            self.pending.fetch_or(PTT_FLAG_UP, Ordering::Release);
+            PttStep {
+                event: Some(PttEvent::Up),
+                swallow: true,
+            }
+        } else {
+            PttStep {
+                event: None,
+                swallow: false,
+            }
+        }
+    }
+
+    /// Release PTT if held past the 60 s stuck-key safety timeout.
+    pub fn check_timeout(&self, now_ms: u64) -> bool {
+        if self.held.load(Ordering::Acquire) {
+            let started = self.pressed_at_ms.load(Ordering::Acquire);
+            if now_ms.saturating_sub(started) >= PTT_MAX_HOLD_MS && self.held.swap(false, Ordering::AcqRel) {
+                self.pending.fetch_or(PTT_FLAG_TIMEOUT, Ordering::Release);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Release PTT on foreground focus loss while held.
+    pub fn on_focus_lost(&self) -> bool {
+        if self.held.swap(false, Ordering::AcqRel) {
+            self.pending.fetch_or(PTT_FLAG_FOCUS_LOST, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn take_pending(&self) -> u8 {
+        self.pending.swap(0, Ordering::AcqRel)
     }
 }
 
@@ -315,5 +487,39 @@ mod tests {
         }
         assert_eq!(q.len(), 4);
         assert!(ks.is_stopped(), "stop latch must survive queue overflow");
+    }
+
+    #[test]
+    fn atomic_ptt_matches_state_machine_and_never_swallows_typing() {
+        let ptt = AtomicPttDetector::new();
+        ptt.configure(Some(PttBinding::default_binding()));
+        // Normal typing + Ctrl+C/V pass through.
+        assert!(!ptt.on_key(WM_KEYDOWN, b'A' as u32, 0, 10).swallow);
+        assert!(!ptt.on_key(WM_KEYDOWN, 0x20, 0, 20).swallow);
+        assert!(!ptt.on_key(WM_KEYDOWN, 0xA2, 0, 30).swallow);
+        assert!(!ptt.on_key(WM_KEYDOWN, b'C' as u32, 0, 35).swallow);
+        assert!(!ptt.on_key(WM_KEYDOWN, b'V' as u32, 0, 40).swallow);
+        // Agent-tagged Ctrl+Space ignored.
+        assert_eq!(ptt.on_key(WM_KEYDOWN, 0x20, EXTRA_INFO, 45).event, None);
+        // Hold, repeat, release.
+        let d = ptt.on_key(WM_KEYDOWN, 0x20, 0, 100);
+        assert_eq!(d.event, Some(PttEvent::Down));
+        assert!(d.swallow);
+        let rep = ptt.on_key(WM_KEYDOWN, 0x20, 0, 150);
+        assert_eq!(rep.event, None);
+        assert!(rep.swallow);
+        let u = ptt.on_key(WM_KEYUP, 0x20, 0, 200);
+        assert_eq!(u.event, Some(PttEvent::Up));
+        assert!(u.swallow);
+        assert_eq!(ptt.take_pending(), PTT_FLAG_DOWN | PTT_FLAG_UP);
+        // 60 s timeout.
+        assert_eq!(ptt.on_key(WM_KEYDOWN, 0x20, 0, 1_000).event, Some(PttEvent::Down));
+        assert!(ptt.check_timeout(61_000));
+        assert!(!ptt.is_held());
+        assert_eq!(ptt.take_pending(), PTT_FLAG_DOWN | PTT_FLAG_TIMEOUT);
+        // Focus loss.
+        assert_eq!(ptt.on_key(WM_KEYDOWN, 0x20, 0, 62_000).event, Some(PttEvent::Down));
+        assert!(ptt.on_focus_lost());
+        assert_eq!(ptt.take_pending(), PTT_FLAG_DOWN | PTT_FLAG_FOCUS_LOST);
     }
 }
