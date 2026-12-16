@@ -401,3 +401,32 @@ Every milestone (`M0`–`M7` / Step 3 Milestones `1`–`10`) must satisfy these 
    - Support **OpenAI cloud TTS** (optional, off by default; requires HTTPS client via `WinHTTP` or brain CLI helper), or start with WinRT local TTS + Live `voice_out` first?
    - App data: leave `src/freefall/` untouched and pass `FREEFALL_MODELS_DIR=%LOCALAPPDATA%\WindowsFall\models` from WindowsFall (recommended), and keep `~/.freefall/app-notes.json` out of scope until upstream adds UI for it?
    - Default mode in the GUI app: `background` (matching macOS app) with `dry-run` as onboarding first try and CLI default?
+
+---
+
+## 9. Upstream `v0.2.0` Sync Review (2026-12-16, read-only)
+
+> WindowsFall is an unofficial Windows edition of Freefall by walidboulanouar (MIT licensed).
+
+- **Divergence:** base `7709dd5` → `upstream/main` (`v0.2.0` / `3008523`) has **11 commits** (`216` files, `+21,689 / -1,617`); our `windowsfall` branch (`a2f234d`) has **20 commits** (not 17).
+- **Tags fetched:** `v0.1.0`, `v0.2.0`.
+- **Upstream Windows preview (`clients/windows/`):** Still **headless CLI only** (zero GUI, zero tray, zero Credential Manager, zero Job Object brain supervisor, zero PTT, zero mic/TTS, zero overlays, zero Drive consent). Added PSF-signed embeddable CPython MSI (`build-msi.ps1`, `scripts/brain-lock-windows.txt`, `Freefall.wxs` Start menu entry + `WixUI_Minimal` + `ARPURLINFOABOUT`/`ARPHELPLINK`, `freefall.cmd`, `check-msi.ps1`), plus backend fixes in `frame.rs` (+179), `uia.rs` (+98), `keys.rs` (+88), `win/capture.rs` (+60), `winlist.rs` (+47), `background.rs` (+31), `win/input.rs` (+14 `let_go`), `win/ax.rs` (+7 `background`).
+- **Upstream Rust refactor:** Extracted `clients/protocol/` (`platform_of` still only maps `"freefall-windows"` — would need our `"windowsfall"` alias!) and added `clients/brain/{gate,lines,pycompat}` (Rust safety gate, draw/command parser, parity tests).
+- **Protocol compatibility:** `protocol/freefall-protocol.v1.json` changes (`routines` capability, `background_focus` error, `routine_only`, `captured`, `layer`, `ax_only`, `target`/`frame_seq`/`withdrawn`, `routine`) are **all additive/optional** on existing messages; `clients/core/src/protocol.rs` has no `deny_unknown_fields`.
+- **M5–M13 overlap:** M5–M12 = **none** in upstream `clients/windows/` (though `clients/brain/lines/src/draw.rs` helps M8, and `open_links.py` helps `open`). M13 = **substantial** (unsigned PSF-signed embeddable Python MSI + Start menu + `check-msi.ps1`).
+- **Dry-run merge (`git merge-tree --write-tree --name-only HEAD upstream/main`):** **`11` conflicts** (`release.yml`, `clients/Cargo.lock`, `MONOREPO.md`, `clients/core/src/lib.rs`, `clients/core/src/session.rs`, `clients/core/tests/session_fake.rs`, `clients/windows/README.md`, `Freefall.wxs` modify/delete, `build-msi.ps1`, `freefall-brain.cmd` modify/delete, `clients/windows/src/uia.rs`). Zero conflicts in our new `secrets.rs`, `settings.rs`, `brain.rs`, `ptt.rs`, `keys_cli.rs`, `win/{secrets,storage,brain,tray}.rs`, `hooks.rs`, `win/monitor.rs`.
+- **Three sync options (no choice made — awaiting user):**
+  1. **Keep base `7709dd5`, merge later:** all **20/20** commits survive untouched; zero churn before M5–M9; misses `v0.2.0` brain/MSI/UIA fixes until later (larger conflict surface later).
+  2. **Rebase `windowsfall` onto `upstream/main` now:** **~18–20/20** commits survive conceptually (re-resolving the **11** conflicted files, moving our `platform_of` edit into `clients/protocol/src/lib.rs`, preserving `WindowsFall.wxs`/`windowsfall-brain.cmd`); cleanest long-term history + immediate `v0.2.0` fixes (`brain-lock-windows.txt`, `check-msi.ps1`, `draw.rs`, `capture`/`uia`/`keys` fixes); requires force-pushing `origin/windowsfall` and full re-test.
+  3. **Adopt upstream `v0.2.0` Windows tree + cherry-pick our gaps:** drops the rename/doc commits and replaces them cleanly on top of `v0.2.0`, keeping ~**10–12/20** feature commits (audit fixes, M2 CredMan/Settings, M3 Job Object/Tray, M4 PTT/Tolerance); fastest way to pick up `v0.2.0` MSI/backend work, but discards commit history continuity and still needs re-applying rename + `platform_of`.
+
+### Windows-Specific Risks & Mitigations (Restated)
+| Risk | Plan |
+|---|---|
+| **Elevated (UAC) windows & Esc hook** | UIPI blocks non-elevated `WH_KEYBOARD_LL` input targeting admin windows. Warn user in disclosure + Settings, keep tray `Stop` working, never elevate WindowsFall. |
+| **UIPI** | Medium-integrity `SendInput`/`PostMessageW` silently fails against elevated targets; detect and surface clear error instead of retrying blindly. |
+| **Protected / DRM windows in capture** | `Windows.Graphics.Capture` returns black pixels for DRM content; detect empty/all-black Private-mode frames and warn instead of acting blindly. |
+| **Antivirus false positives (`SendInput` / hooks)** | Transparent MIT source, reproducible builds, exact dependency pins (`cargo deny` clean), code signing when budget permits, document VirusTotal/submission steps in M13. |
+| **SmartScreen for unsigned MSI** | Document unsigned status clearly; plan OV/EV or Azure Trusted Signing in M13; ship SHA-256 checksums on releases. |
+| **Yellow capture border** | Show border truthfully whenever capturing; investigate Win11 `IsBorderRequired = false` only as opt-in while preserving visible indicator. |
+| **ARM64** | Core & `windows-rs` support `aarch64-pc-windows-msvc`, but `onnxruntime==1.23.2` / `pywin32` / embeddable Python ARM64 wheel availability must be audited before promising ARM64 builds (defer ARM64 until x64 passes acceptance). |

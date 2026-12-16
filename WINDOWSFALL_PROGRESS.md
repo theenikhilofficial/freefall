@@ -5,7 +5,7 @@
 - **Last updated:** 2026-12-16
 - **Repo root:** `D:\wf` (fork `https://github.com/theenikhilofficial/freefall.git`, upstream `https://github.com/walidboulanouar/freefall.git`)
 - **Active branch:** `windowsfall` (branched from `main` at `7709dd5`, tracking `origin/windowsfall`, re-authored to `237396861+theenikhilofficial@users.noreply.github.com`)
-- **Current milestone:** **M4 (PTT + single-Esc + `PointerTolerance`) implemented, unit-tested, and idle-measured** — awaiting quiet desktop window to run live `FREEFALL_WINDOWS_E2E=1` hook proof (`ptt_and_double_esc_work_while_brain_is_suspended`) before moving to **M5 (WASAPI mic + local Whisper)**.
+- **Current milestone:** **M4 committed & pushed (`a2f234d`) + Upstream `v0.2.0` sync review & 21-row parity checklist complete** — **STOPPED** awaiting user choice of sync option (1 / 2 / 3) before starting M5 (and quiet-desktop window for live M4 hook proof).
 - **Toolchain verified on this PC (Windows 11 Home Single Language `10.0.26300`, x64):**
   - `git version 2.56.1.windows.2` (`C:\Program Files\Git\cmd\git.exe`)
   - `rustup 1.29.3`, `rustc 1.100.1`, `cargo 1.100.1`, `clippy 0.1.100`, `rustfmt 1.11.0-stable` (`stable-x86_64-pc-windows-msvc`; no `rust-toolchain` file in repo, satisfies `>= 1.85`)
@@ -184,5 +184,6 @@
   - Do not change `protocol/`. Do not build camera, hand-gesture, head-marking, or game-playing features; write a short RFC in `docs/` covering camera frames, consent, privacy, and model cost, then stop.
 
 ## Next step
-1. When user keeps mouse & keyboard still, run `FREEFALL_WINDOWS_E2E=1 cargo test --locked --manifest-path clients/Cargo.toml -p windowsfall --test e2e_windows -- --exact ptt_and_double_esc_work_while_brain_is_suspended --test-threads=1 --nocapture` and record `max_callback_ns` and Scenario 6 result.
-2. Then on user `"next"`, start **Milestone 5 (WASAPI microphone capture + local Whisper on `127.0.0.1`)**.
+**STOP — awaiting user decision on upstream `v0.2.0` sync option (1, 2, or 3) documented in `WINDOWSFALL_PLAN.md` §9** (do **not** merge, rebase, or start M5 until approved).
+- Still pending quiet-desktop window: `FREEFALL_WINDOWS_E2E=1` `ptt_and_double_esc_work_while_brain_is_suspended` (reports `max_callback_ns` and records Scenario 6 evidence).
+- After sync decision & hook proof: start **Milestone 5 (WASAPI mic capture + local Whisper on `127.0.0.1`)**.
