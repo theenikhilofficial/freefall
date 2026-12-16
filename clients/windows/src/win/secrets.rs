@@ -194,8 +194,10 @@ pub fn read_secret_stdin() -> Result<String, String> {
     // SAFETY: queries stdin handle mode; fails harmlessly when stdin is piped.
     if let Ok(handle) = unsafe { GetStdHandle(STD_INPUT_HANDLE) } {
         let mut mode = CONSOLE_MODE(0);
+        // SAFETY: `handle` came from `GetStdHandle(STD_INPUT_HANDLE)`; `mode` is initialized.
         if unsafe { GetConsoleMode(handle, &mut mode) }.is_ok() {
             let no_echo = CONSOLE_MODE(mode.0 & !ENABLE_ECHO_INPUT.0);
+            // SAFETY: clears `ENABLE_ECHO_INPUT` on the verified console handle; `EchoGuard` restores `mode`.
             if unsafe { SetConsoleMode(handle, no_echo) }.is_ok() {
                 guard = Some(EchoGuard { handle, saved: mode });
                 let _ = io::stderr().write_all(b"Enter key (input hidden): ");

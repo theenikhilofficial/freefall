@@ -225,6 +225,7 @@ fn has_cjk_ime_layout() -> bool {
         return false;
     }
     let mut list = vec![HKL::default(); count.min(64) as usize];
+    // SAFETY: `list` is a valid mutable slice capped at 64 entries for the OS query.
     let filled = unsafe { GetKeyboardLayoutList(Some(&mut list)) }.max(0) as usize;
     list.iter().take(filled).any(|hkl| {
         let primary_lang = (hkl.0 as usize) & 0x03FF;

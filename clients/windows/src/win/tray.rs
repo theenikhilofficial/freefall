@@ -325,6 +325,7 @@ impl TrayHandle {
                         Err(e) => {
                             for prev in icons.iter().take(idx) {
                                 if *prev != 0 {
+                                    // SAFETY: `icons[..idx]` holds valid owned `HICON` handles created above.
                                     unsafe {
                                         let _ = DestroyIcon(HICON(*prev as *mut _));
                                     }
@@ -494,6 +495,7 @@ mod tests {
             tray.set_state(st, st.label());
         }
         // Trigger menu Stop command directly via WM_COMMAND.
+        // SAFETY: posts `WM_COMMAND` to this test's live hidden tray window handle.
         unsafe {
             let _ = PostMessageW(
                 Some(HWND(tray.hwnd_raw() as *mut _)),

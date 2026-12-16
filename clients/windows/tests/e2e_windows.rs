@@ -488,6 +488,8 @@ fn ptt_and_double_esc_work_while_brain_is_suspended() {
         win::brain::StartOutcome::Started { pid, .. } => pid,
         other => panic!("expected Started, got {other:?}"),
     };
+    // SAFETY: suspends threads of the child python process just spawned by this test;
+    // every opened snapshot/thread handle is closed before leaving the block.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).unwrap();
         let mut entry = THREADENTRY32 {

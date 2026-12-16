@@ -164,6 +164,7 @@ mod tests {
                 return Err(format!("GetNamedSecurityInfoW: {status:?}"));
             }
             let mut sddl_ptr = PWSTR::null();
+            // SAFETY: `sd` was populated by `GetNamedSecurityInfoW` and freed below; `sddl_ptr` is OS-allocated.
             let conv = unsafe {
                 ConvertSecurityDescriptorToStringSecurityDescriptorW(
                     sd,
@@ -175,7 +176,9 @@ mod tests {
             };
             let sddl = match conv {
                 Ok(()) => {
+                    // SAFETY: `sddl_ptr` is a valid NUL-terminated UTF-16 string until `LocalFree`.
                     let s = unsafe { sddl_ptr.to_string() }.map_err(|e| e.to_string());
+                    // SAFETY: `sddl_ptr` was allocated by `ConvertSecurityDescriptorToStringSecurityDescriptorW`.
                     unsafe {
                         let _ = LocalFree(Some(HLOCAL(sddl_ptr.0.cast())));
                     }
@@ -183,6 +186,7 @@ mod tests {
                 }
                 Err(e) => Err(format!("SDDL convert: {e}")),
             };
+            // SAFETY: `sd` was allocated by `GetNamedSecurityInfoW`.
             unsafe {
                 let _ = LocalFree(Some(HLOCAL(sd.0)));
             }
