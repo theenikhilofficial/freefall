@@ -5,7 +5,7 @@
 - **Last updated:** 2026-12-16
 - **Repo root:** `D:\wf` (fork `https://github.com/theenikhilofficial/freefall.git`, upstream `https://github.com/walidboulanouar/freefall.git`)
 - **Active branch:** `windowsfall` (branched from `main` at `7709dd5`, tracking `origin/windowsfall`, re-authored to `237396861+theenikhilofficial@users.noreply.github.com`)
-- **Current milestone:** **M3 (Brain process manager + tray icon) COMPLETE & VERIFIED** → ready for **M4 (Push-to-talk hotkey + Esc-twice integration)** on user `"next"`.
+- **Current milestone:** **M4 (PTT + single-Esc + `PointerTolerance`) implemented, unit-tested, and idle-measured** — awaiting quiet desktop window to run live `FREEFALL_WINDOWS_E2E=1` hook proof (`ptt_and_double_esc_work_while_brain_is_suspended`) before moving to **M5 (WASAPI mic + local Whisper)**.
 - **Toolchain verified on this PC (Windows 11 Home Single Language `10.0.26300`, x64):**
   - `git version 2.56.1.windows.2` (`C:\Program Files\Git\cmd\git.exe`)
   - `rustup 1.29.3`, `rustc 1.100.1`, `cargo 1.100.1`, `clippy 0.1.100`, `rustfmt 1.11.0-stable` (`stable-x86_64-pc-windows-msvc`; no `rust-toolchain` file in repo, satisfies `>= 1.85`)
@@ -149,6 +149,32 @@
   - Capture / microphone when idle: **`IDLE_CHECK_CAPTURE_MIC_MODS=NONE`** (no `Graphics.Capture`, `Windows.Media`, `mmdevapi`, or `AudioSes` modules loaded in `windowsfall.exe`).
 - **Not run in M3:** live desktop Esc-twice hook test while brain is suspended (held back until user confirms mouse is still), Drive-mode takeover, `build-msi.ps1` (M13).
 
+## Milestone 4 — Push-to-talk + single-Esc + `PointerTolerance` (IMPLEMENTED; live hook proof pending quiet desktop)
+- **Pre-M4 checks on `cdfc301`:** `git branch -D backup-before-reauthor` done; `cargo deny check` ok; `clippy -D warnings` ok; `143/143` workspace tests ok; `10/10` protocol pytest ok.
+- **Differences noted vs `Safety.swift`:**
+  - `Safety.swift` carries `flagsChanged`, `mouseDrag`, and `x`/`y` directly on `ObservedInput`; `clients/core/src/safety.rs` keeps `UserEvent` fields unchanged (avoiding edits to `clients/linux/`) and adds `observe_at(e, pos, agent_busy)` + `last_user_input()` / `idle_for(now)`. On Windows `WH_KEYBOARD_LL` delivers modifiers as `KeyDown`/`KeyUp` and drags as `MouseMove`.
+  - `PointerTolerance` values match `Safety.swift` identically: `Sensitive` (`2` / `0.25s` / `0px`), `Standard` default (`3` / `0.25s` / `0px`), `Assistive` (`3` / `0.5s` / `48px` straight-line, count-only fallback without coords), `effective(Mode::Background) == Standard`.
+- **Changes (zero new crates; 1 official feature flag `Win32_System_Registry` on pinned `windows = "=0.62.2"`):**
+  - `clients/core/src/ptt.rs`: `PttBinding` (`Ctrl+Space` default, `Ctrl+Shift+Space` fallback, requires modifier or `F1`–`F12`), explicit swallow policy (modifiers & unrelated keys/typing/`Ctrl+C`/`Ctrl+V` ALWAYS pass through; only matching trigger key chord and its auto-repeats/release are swallowed), `PttStateMachine` (ignores `EVENT_TAG`, ignores repeat, handles modifier-first release, focus loss, `60 s` stuck-key timeout), `check_ptt_conflicts` (`HKCU\Keyboard Layout\Toggle` + CJK IME fallback), `SingleEscHandler` stubs (`clear_drawings`, `stop_speech`).
+  - `clients/core/src/safety.rs` & `settings.rs`: `PointerTolerance`, `observe_at`, `pointer_tolerance` setting (default `standard`), `ptt_shortcut` validated via `PttBinding::parse`.
+  - `clients/windows/src/hooks.rs`: lock-free, allocation-free `AtomicPttDetector` (`PTT_FLAG_DOWN`/`UP`/`TIMEOUT`/`FOCUS_LOST`).
+  - `clients/windows/src/win/monitor.rs`: `detect_ptt_conflicts` (`RegGetValueW` + `GetKeyboardLayoutList`), `start_with_ptt`, zero-alloc / `try_lock()` non-blocking hook callbacks with `MAX_CALLBACK_NS` timing, atomic `SINGLE_ESC_COUNT` handled off-thread, auto-reset `wake_event`, off-thread `poll_ptt()` enforcing `60 s` timeout and foreground-window focus-loss release.
+  - `clients/windows/src/lib.rs`: `windowsfall tray` runs conflict check, enables PTT, flips tray state to `Listening` while held (no audio yet — M5), runs single-Esc stub off-thread.
+  - `clients/windows/tests/e2e_windows.rs`: added `ptt_and_double_esc_work_while_brain_is_suspended` (gated behind `FREEFALL_WINDOWS_E2E=1`; **not run yet** until user confirms mouse/keyboard are still).
+- **Verified on real Windows 11:**
+  - `cargo fmt --check`: PASS.
+  - `cargo clippy --locked --workspace --all-targets -- -D warnings`: PASS (fixed 1 `if_same_then_else` in `win/monitor.rs`).
+  - `cargo test --locked` (`FREEFALL_PYTHON`): **150/150 PASS** (`42` core unit + `6` `brain_e2e` + `17` `session_fake` + `3` `spec` + `26` linux unit + `55` windows unit incl. `detect_ptt_conflicts_reads_windows_state` → `effective=Ctrl+Space fell_back=false warnings=[]` + `1` `brain_platform`).
+  - `cargo deny --manifest-path clients/Cargo.toml check`: PASS (`advisories ok, bans ok, licenses ok, sources ok`).
+  - `pytest tests/test_protocol_spec.py`: **10/10 PASS** (`1.03s`).
+  - Release build: `C:\ft\release\windowsfall.exe` = `1,381,888` bytes.
+- **Measured 5-minute idle table (`300.15 s`, `24` logical CPUs, tray + PTT `Ctrl+Space` + brain up):**
+  - `windowsfall.exe tray` (`PID 16720`): `PrivBytes` `2,633,728` → `2,592,768` → `2,600,960`; `WS` `14,188,544` → `14,123,008` → `14,254,080`; `Handles` `218` → `217` → `216`; `Threads` `10` → `9` → `9`; `CpuSec` `0.0625` → `0.390625` → `0.640625` (**avg `0.008%`**).
+  - Direct child `.venv\Scripts\python.exe` stub (`PID 6516`): `PrivBytes` `884,736` → `888,832` → `892,928`; `Handles/Threads` `63/3` flat; **avg `0%`**.
+  - Grandchild real `python.exe` brain (`PID 4740`): `PrivBytes` `26,992,640` → `26,955,776` → `26,927,104`; `WS` `37,462,016` → `37,421,056` → `37,531,648`; `Handles` `181` → `181` → `180`; `Threads` `6` → `5` → `4`; `CpuSec` `0.234375` flat (**avg `0%`**).
+  - `IDLE_CAPTURE_MIC_MODS=NONE`, `CLEANUP_PORT_BUSY=False`.
+- **Pending user quiet-desktop window:** run `FREEFALL_WINDOWS_E2E=1` `ptt_and_double_esc_work_while_brain_is_suspended` to measure `max_callback_ns`, verify PTT down/up + tagged-key ignore + Esc-twice kill with suspended brain (Scenario 6).
+
 ## Optional phase (gated — NOT started)
 - **Gate:** Do **not** start until all 10 scenarios in `WINDOWSFALL_ACCEPTANCE.md` are marked **PASS** **and** the user explicitly says `"start optional phase"`.
 - **Scope (WindowsFall-only extra, not macOS parity):**
@@ -158,7 +184,5 @@
   - Do not change `protocol/`. Do not build camera, hand-gesture, head-marking, or game-playing features; write a short RFC in `docs/` covering camera frames, consent, privacy, and model cost, then stop.
 
 ## Next step
-Wait for user `"next"` to start **Milestone 4 (Push-to-talk hotkey + single-Esc / `PointerTolerance`)**:
-- Hold-to-talk press + release inside `WH_KEYBOARD_LL` (since `RegisterHotKey` emits no key-up), configurable (default `Ctrl+Space`), IME and `HKCU\Keyboard Layout\Toggle` conflict checks.
-- Single-Esc callback + `PointerTolerance` (`sensitive`/`standard`/`assistive`, 48 px minTravel) in `clients/core/src/safety.rs`.
-- Optional before M4: run live desktop Esc-twice test while brain is suspended once user keeps mouse still, and delete local `backup-before-reauthor` when satisfied.
+1. When user keeps mouse & keyboard still, run `FREEFALL_WINDOWS_E2E=1 cargo test --locked --manifest-path clients/Cargo.toml -p windowsfall --test e2e_windows -- --exact ptt_and_double_esc_work_while_brain_is_suspended --test-threads=1 --nocapture` and record `max_callback_ns` and Scenario 6 result.
+2. Then on user `"next"`, start **Milestone 5 (WASAPI microphone capture + local Whisper on `127.0.0.1`)**.

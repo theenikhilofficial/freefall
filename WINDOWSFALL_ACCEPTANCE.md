@@ -6,7 +6,7 @@
 > earlier headless tests is noted for traceability only.
 
 - **Repo / branch:** `D:\wf` (`windowsfall`)
-- **Last updated:** 2026-12-16 (Milestone 3 — Brain process manager + tray icon)
+- **Last updated:** 2026-12-16 (Milestone 4 — PTT + single-Esc + `PointerTolerance`)
 
 | # | Scenario | Status | Target Milestone | Evidence / Notes |
 |---|---|---|---|---|
