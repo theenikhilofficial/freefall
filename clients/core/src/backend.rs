@@ -71,10 +71,35 @@ pub trait Input {
     }
 }
 
+/// Outcome of opening a trusted app, folder, or allowed URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenOutcome {
+    pub via: &'static str,
+    pub target: String,
+    pub hwnd: Option<isize>,
+    pub pid: Option<u32>,
+    pub focus_moved: Option<bool>,
+}
+
+/// Platform seam for `open "name"`. Default implementations refuse cleanly.
+pub trait Opener {
+    fn open(&mut self, name: &str, mode: Mode, timeout: std::time::Duration) -> Result<OpenOutcome, String>;
+}
+
+/// Default opener for platforms/fakes without a launcher.
+pub struct UnsupportedOpener;
+
+impl Opener for UnsupportedOpener {
+    fn open(&mut self, _name: &str, _mode: Mode, _timeout: std::time::Duration) -> Result<OpenOutcome, String> {
+        Err("bad_command: this client cannot open apps or folders yet".into())
+    }
+}
+
 /// Every OS seam a client needs, boxed so the session is OS-neutral.
 pub struct Backends {
     pub capture: Box<dyn Capture>,
     pub ax: Box<dyn Accessibility>,
     pub input: Box<dyn Input>,
     pub probe: Box<dyn ProcessProbe>,
+    pub opener: Box<dyn Opener>,
 }

@@ -472,9 +472,9 @@ impl<T: Transport> Client<T> {
     }
 
     /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    /// that app (`Notepad` is `notepad.exe`). Dry-run validates and plans it;
+    /// acting modes delegate to the platform [`Opener`](crate::backend::Opener).
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -482,9 +482,18 @@ impl<T: Transport> Client<T> {
             return Err("off_target_app".into());
         }
         if self.cfg.mode == Mode::DryRun {
+            crate::open::validate_request(name)?;
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
-        Err("bad_command: this client cannot open apps or folders yet".into())
+        let outcome = self.b.opener.open(name, self.cfg.mode, crate::open::OPEN_TIMEOUT)?;
+        let mut obs = json!({
+            "via": outcome.via,
+            "target": outcome.target,
+        });
+        if let Some(moved) = outcome.focus_moved {
+            obs["focus_moved"] = json!(moved);
+        }
+        Ok(obs)
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
