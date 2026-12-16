@@ -163,6 +163,20 @@ pub fn discover_python(
     })
 }
 
+/// Append optional `--stt` and `--stt-language` flags (never keys).
+pub fn append_audio_args(launch: &mut PythonLaunch, stt: &str, language: &str) {
+    let s = stt.trim();
+    if !s.is_empty() {
+        launch.args.push("--stt".into());
+        launch.args.push(s.into());
+    }
+    let l = language.trim();
+    if !l.is_empty() {
+        launch.args.push("--stt-language".into());
+        launch.args.push(l.into());
+    }
+}
+
 fn find_python_exe(exe_dir: &Path, cwd: &Path, exists: &dyn Fn(&Path) -> bool) -> Result<(PathBuf, bool), String> {
     // Installed MSI layout: <install>\bin\windowsfall.exe + <install>\brain\python\python.exe
     if let Some(parent) = exe_dir.parent() {

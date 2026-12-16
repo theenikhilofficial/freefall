@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::audio::validate_stt_spec;
 use crate::protocol::{DEFAULT_BRAIN_URL, Mode};
 use crate::ptt::PttBinding;
 use crate::safety::PointerTolerance;
@@ -59,12 +60,18 @@ pub struct Settings {
     pub local_whisper: bool,
     #[serde(default)]
     pub voice_language: String,
+    #[serde(default)]
+    pub audio_device: String,
+    #[serde(default)]
+    pub stt: String,
     #[serde(default = "default_ptt_shortcut")]
     pub ptt_shortcut: String,
     #[serde(default)]
     pub pointer_tolerance: PointerTolerance,
     #[serde(default)]
     pub disclosure_accepted: bool,
+    #[serde(default)]
+    pub disclosure_providers: Vec<String>,
     /// Preserves unknown fields from newer versions, after rejecting any
     /// key-like names or secret-shaped values during [`Self::validate`].
     #[serde(flatten)]
@@ -82,9 +89,12 @@ impl Default for Settings {
             speak_replies: false,
             local_whisper: false,
             voice_language: String::new(),
+            audio_device: String::new(),
+            stt: String::new(),
             ptt_shortcut: default_ptt_shortcut(),
             pointer_tolerance: PointerTolerance::default(),
             disclosure_accepted: false,
+            disclosure_providers: Vec::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -104,9 +114,12 @@ impl fmt::Debug for Settings {
             .field("speak_replies", &self.speak_replies)
             .field("local_whisper", &self.local_whisper)
             .field("voice_language", &redact(&self.voice_language, &[]))
+            .field("audio_device", &redact(&self.audio_device, &[]))
+            .field("stt", &redact(&self.stt, &[]))
             .field("ptt_shortcut", &redact(&self.ptt_shortcut, &[]))
             .field("pointer_tolerance", &self.pointer_tolerance)
             .field("disclosure_accepted", &self.disclosure_accepted)
+            .field("disclosure_providers", &self.disclosure_providers)
             .field("extra_keys", &extra_keys)
             .finish()
     }
@@ -143,12 +156,20 @@ impl Settings {
             ("model", self.model.as_str()),
             ("brain_url", self.brain_url.as_str()),
             ("voice_language", self.voice_language.as_str()),
+            ("audio_device", self.audio_device.as_str()),
+            ("stt", self.stt.as_str()),
             ("ptt_shortcut", self.ptt_shortcut.as_str()),
         ] {
             if looks_like_secret_value(val) {
                 return Err(format!("settings field '{field}' looks like a secret"));
             }
         }
+        for item in &self.disclosure_providers {
+            if looks_like_secret_value(item) {
+                return Err("settings field 'disclosure_providers' looks like a secret".into());
+            }
+        }
+        validate_stt_spec(&self.stt)?;
         validate_extra_map(&self.extra, "")?;
         PttBinding::parse(&self.ptt_shortcut)?;
         Ok(())

@@ -610,3 +610,23 @@ fn session_log_redacts_secret_shapes_in_brain_errors_and_confirms() {
     }
     assert!(joined.contains("[redacted]"), "{joined}");
 }
+
+#[test]
+fn send_audio_and_end_audio_match_brain_wire_format() {
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    let chunk = vec![0u8; freefall_client_core::audio::CHUNK_BYTES];
+    assert!(c.send_audio(&[1u8; 3]).is_err(), "odd PCM16 must be refused");
+    c.send_audio(&chunk).unwrap();
+    let media = brain.expect("media");
+    assert_eq!(media["kind"], json!(2));
+    assert_eq!(media["seq"], json!(1));
+
+    c.end_audio(Some([123.4, 567.8])).unwrap();
+    assert_eq!(
+        brain.expect("input.audio.end"),
+        json!({"pointer": {"x": 123.0, "y": 568.0}})
+    );
+
+    c.end_audio(None).unwrap();
+    assert_eq!(brain.expect("input.audio.end"), json!({}));
+}

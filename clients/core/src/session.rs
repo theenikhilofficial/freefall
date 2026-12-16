@@ -76,6 +76,7 @@ pub struct Client<T: Transport> {
     ids: u64,
     pub session: Option<String>,
     seq: u32,
+    audio_seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
@@ -106,6 +107,7 @@ impl<T: Transport> Client<T> {
             ids: 0,
             session: None,
             seq: 0,
+            audio_seq: 0,
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
@@ -181,6 +183,28 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// Stream one 24 kHz mono PCM16 LE chunk (`MediaKind::AudioIn = 2`).
+    pub fn send_audio(&mut self, pcm16_le: &[u8]) -> Result<(), String> {
+        if !pcm16_le.len().is_multiple_of(2) {
+            return Err("audio chunk must have an even byte length (PCM16)".into());
+        }
+        self.audio_seq = self.audio_seq.wrapping_add(1);
+        self.t
+            .send_binary(media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, pcm16_le))
+    }
+
+    /// End a push-to-talk turn. Matches `ClientSession.swift:382-385` and
+    /// `src/freefall/server/session.py:504` by carrying `pointer` when known.
+    pub fn end_audio(&mut self, pointer: Option<[f64; 2]>) -> Result<(), String> {
+        let payload = match pointer {
+            Some([x, y]) if x.is_finite() && y.is_finite() => {
+                json!({ "pointer": { "x": x.round(), "y": y.round() } })
+            }
+            _ => json!({}),
+        };
+        self.send(ev::INPUT_AUDIO_END, &payload)
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
