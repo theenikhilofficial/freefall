@@ -8,7 +8,6 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
@@ -723,7 +722,7 @@ impl Input for XTestInput {
 // ------------------------------------------------------------------ monitor
 
 /// Start the XInput2 raw-event monitor on its own connection and thread.
-pub fn start_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
+pub fn start_monitor(tx: monitor::SignalSender) -> Result<(), String> {
     let x = X11::connect()?;
     let v = x.conn.xinput_xi_query_version(2, 2).map_err(e)?.reply().map_err(e)?;
     if (v.major_version, v.minor_version) < (2, 0) {

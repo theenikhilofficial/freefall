@@ -8,7 +8,6 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
@@ -471,7 +470,7 @@ impl Input for RemoteInput {
 
 /// Bind the stop shortcut through the GlobalShortcuts portal and report its
 /// activations from a thread. Fails when the portal backend lacks it.
-pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
+pub fn start_shortcut_monitor(tx: monitor::SignalSender) -> Result<(), String> {
     const GS: &str = "org.freedesktop.portal.GlobalShortcuts";
     let mut p = Portal::connect()?;
     let session = p.create_session(GS)?;

@@ -12,10 +12,14 @@
 //!
 //! The OS side runs on its own thread and sends here through a channel.
 
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use freefall_client_core::safety::{EVENT_TAG, UserEvent, UserEventKind};
+
+/// Maximum queued signals between the monitor thread and `ChannelMonitor::drain`.
+pub const MAX_QUEUE_LEN: usize = 256;
 
 /// XInput2 raw event types (XI2.h).
 pub const XI_RAW_KEY_PRESS: u16 = 13;
@@ -89,24 +93,88 @@ pub fn stop_events(t: f64) -> [UserEvent; 2] {
     [esc, esc]
 }
 
+#[derive(Debug)]
+struct QueueState {
+    items: VecDeque<Signal>,
+    /// Latched when `Signal::Stop` arrives so a flood can never evict it.
+    stop_pending: bool,
+    sender_count: usize,
+    receiver_alive: bool,
+}
+
+/// Returned by [`SignalSender::send`] after [`ChannelMonitor`] has been dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Disconnected;
+
+/// Bounded, non-blocking sender side of [`ChannelMonitor`]. When full, drops
+/// the oldest queued signal while keeping any pending `Signal::Stop`.
+#[derive(Debug)]
+pub struct SignalSender(Arc<Mutex<QueueState>>);
+
+impl SignalSender {
+    pub fn send(&self, signal: Signal) -> Result<(), Disconnected> {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.receiver_alive {
+            return Err(Disconnected);
+        }
+        if signal == Signal::Stop {
+            g.stop_pending = true;
+            return Ok(());
+        }
+        if g.items.len() >= MAX_QUEUE_LEN {
+            g.items.pop_front();
+        }
+        g.items.push_back(signal);
+        Ok(())
+    }
+}
+
+impl Clone for SignalSender {
+    fn clone(&self) -> Self {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.sender_count += 1;
+        SignalSender(Arc::clone(&self.0))
+    }
+}
+
+impl Drop for SignalSender {
+    fn drop(&mut self) {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.sender_count = g.sender_count.saturating_sub(1);
+    }
+}
+
 /// The session's end of the monitor thread. A thread that dies (lost X
 /// connection, portal closed) is reported as a stop: the user would
 /// otherwise have no way to stop the agent.
 #[derive(Debug)]
 pub struct ChannelMonitor {
-    rx: Receiver<Signal>,
+    shared: Arc<Mutex<QueueState>>,
     start: Instant,
     dead: bool,
-    /// `idle()` keeps its own sender, so the channel never disconnects.
-    _keep: Option<Sender<Signal>>,
+    /// `idle()` keeps its own sender, so the queue never disconnects.
+    _keep: Option<SignalSender>,
+}
+
+impl Drop for ChannelMonitor {
+    fn drop(&mut self) {
+        let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        g.receiver_alive = false;
+    }
 }
 
 impl ChannelMonitor {
-    pub fn new() -> (ChannelMonitor, Sender<Signal>) {
-        let (tx, rx) = channel();
+    pub fn new() -> (ChannelMonitor, SignalSender) {
+        let shared = Arc::new(Mutex::new(QueueState {
+            items: VecDeque::new(),
+            stop_pending: false,
+            sender_count: 1,
+            receiver_alive: true,
+        }));
+        let tx = SignalSender(Arc::clone(&shared));
         (
             ChannelMonitor {
-                rx,
+                shared,
                 start: Instant::now(),
                 dead: false,
                 _keep: None,
@@ -119,31 +187,34 @@ impl ChannelMonitor {
     /// Guide) when no real monitor could start: it never reports anything,
     /// in particular never a disconnect (which would read as a stop).
     pub fn idle() -> ChannelMonitor {
-        let (tx, rx) = channel();
-        ChannelMonitor {
-            rx,
-            start: Instant::now(),
-            dead: false,
-            _keep: Some(tx),
-        }
+        let (mut m, tx) = Self::new();
+        m._keep = Some(tx);
+        m
     }
 
     /// Events since the last call, for `RunHooks.user_events`. Never blocks.
     pub fn drain(&mut self) -> Vec<UserEvent> {
-        let mut out = Vec::new();
-        loop {
-            match self.rx.try_recv() {
-                Ok(Signal::User(e)) => out.push(e),
-                Ok(Signal::Stop) => out.extend(stop_events(self.start.elapsed().as_secs_f64())),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    if !self.dead {
-                        self.dead = true;
-                        out.extend(stop_events(self.start.elapsed().as_secs_f64()));
-                    }
-                    break;
-                }
+        let (drained, stop_pending, disconnected) = {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let drained: Vec<Signal> = g.items.drain(..).collect();
+            let stop_pending = std::mem::take(&mut g.stop_pending);
+            let disconnected = g.sender_count == 0;
+            (drained, stop_pending, disconnected)
+        };
+        let t = self.start.elapsed().as_secs_f64();
+        let mut out = Vec::with_capacity(drained.len() + if stop_pending || disconnected { 2 } else { 0 });
+        for sig in drained {
+            match sig {
+                Signal::User(e) => out.push(e),
+                Signal::Stop => out.extend(stop_events(t)),
             }
+        }
+        if stop_pending {
+            out.extend(stop_events(t));
+        }
+        if disconnected && !self.dead {
+            self.dead = true;
+            out.extend(stop_events(t));
         }
         out
     }
@@ -233,5 +304,25 @@ mod tests {
         assert!(bound_trigger(&[s(STOP_SHORTCUT_ID, "  ")]).is_err());
         assert!(bound_trigger(&[s("other", "Ctrl+Q")]).is_err());
         assert!(bound_trigger(&[]).is_err());
+    }
+
+    #[test]
+    fn queue_is_bounded_drops_oldest_and_preserves_stop() {
+        let (mut m, tx) = ChannelMonitor::new();
+        tx.send(Signal::Stop).unwrap();
+        for i in 0..(MAX_QUEUE_LEN + 20) {
+            tx.send(Signal::User(UserEvent {
+                kind: UserEventKind::MouseMove,
+                tag: 0,
+                t: i as f64,
+            }))
+            .unwrap();
+        }
+        let drained = m.drain();
+        // Exactly MAX_QUEUE_LEN user events + 2 stop events.
+        assert_eq!(drained.len(), MAX_QUEUE_LEN + 2);
+        assert_eq!(drained[0].t, 20.0);
+        assert_eq!(drained[MAX_QUEUE_LEN - 1].t, (MAX_QUEUE_LEN + 19) as f64);
+        assert!(kills(&drained, &mut InputArbiter::new()));
     }
 }
