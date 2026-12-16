@@ -29,11 +29,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, ICONINFO, MF_GRAYED,
     MF_SEPARATOR, MF_STRING, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSMICON, SetForegroundWindow,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, UnregisterClassW,
-    WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_POPUP,
+    WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+    WNDCLASSW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
-const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("Local\\WindowsFall.SingleInstance");
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\WindowsFall.SingleInstance";
 const TRAY_CLASS: PCWSTR = w!("WindowsFallTrayWindow");
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_TRAY_UPDATE: u32 = WM_APP + 2;
@@ -41,6 +42,7 @@ const WM_TRAY_QUIT: u32 = WM_APP + 3;
 const ID_HEADER: usize = 1000;
 const ID_STOP: usize = 1001;
 const ID_QUIT: usize = 1002;
+const ID_OPEN: usize = 1003;
 const TRAY_ICON_ID: u32 = 1;
 
 /// Named-mutex single-instance guard. Released cleanly on `Drop`.
@@ -51,9 +53,15 @@ unsafe impl Send for SingleInstance {}
 
 impl SingleInstance {
     pub fn acquire() -> Result<Self, String> {
-        // SAFETY: valid constant UTF-16 name; handle closed in Drop.
-        let handle =
-            unsafe { CreateMutexW(None, false, SINGLE_INSTANCE_MUTEX) }.map_err(|e| format!("CreateMutexW: {e}"))?;
+        Self::acquire_named(SINGLE_INSTANCE_MUTEX)
+    }
+
+    /// Acquire a caller-named mutex (tests use a unique name so an active
+    /// desktop WindowsFall instance never breaks test runs).
+    pub fn acquire_named(name: &str) -> Result<Self, String> {
+        let wide = windows::core::HSTRING::from(name);
+        // SAFETY: valid UTF-16 name; handle closed in Drop.
+        let handle = unsafe { CreateMutexW(None, false, &wide) }.map_err(|e| format!("CreateMutexW: {e}"))?;
         // SAFETY: immediately follows CreateMutexW on this thread.
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             unsafe {
@@ -77,6 +85,7 @@ impl Drop for SingleInstance {
 struct SharedState {
     state: TrayState,
     detail: String,
+    on_open: Box<dyn Fn() + Send + Sync>,
     on_stop: Box<dyn Fn() + Send + Sync>,
     on_quit: Box<dyn Fn() + Send + Sync>,
 }
@@ -198,6 +207,8 @@ fn show_menu(hwnd: HWND) {
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_HEADER, PCWSTR(label_w.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, ID_OPEN, w!("Open WindowsFall"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, ID_STOP, w!("Stop"));
         let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit"));
         let mut pt = POINT::default();
@@ -222,6 +233,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             let ev = (lparam.0 & 0xFFFF) as u32;
             if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
                 show_menu(hwnd);
+            } else if (ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK)
+                && let Some(shared) = current_shared()
+                && let Ok(g) = shared.lock()
+            {
+                (g.on_open)();
             }
             LRESULT(0)
         }
@@ -236,7 +252,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         }
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
-            if id == ID_STOP {
+            if id == ID_OPEN {
+                if let Some(shared) = current_shared()
+                    && let Ok(g) = shared.lock()
+                {
+                    (g.on_open)();
+                }
+            } else if id == ID_STOP {
                 if let Some(shared) = current_shared()
                     && let Ok(g) = shared.lock()
                 {
@@ -272,9 +294,20 @@ impl TrayHandle {
         on_stop: impl Fn() + Send + Sync + 'static,
         on_quit: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
+        Self::start_with_open(initial, detail, || {}, on_stop, on_quit)
+    }
+
+    pub fn start_with_open(
+        initial: TrayState,
+        detail: String,
+        on_open: impl Fn() + Send + Sync + 'static,
+        on_stop: impl Fn() + Send + Sync + 'static,
+        on_quit: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, String> {
         let shared = Arc::new(Mutex::new(SharedState {
             state: initial,
             detail,
+            on_open: Box::new(on_open),
             on_stop: Box::new(on_stop),
             on_quit: Box::new(on_quit),
         }));
@@ -444,10 +477,14 @@ mod tests {
 
     #[test]
     fn single_instance_rejects_second_holder_and_releases_on_drop() {
-        let first = SingleInstance::acquire().expect("first mutex acquire");
-        assert!(SingleInstance::acquire().is_err(), "second instance must be refused");
+        let unique = format!("Local\\WindowsFall.SingleInstance.Test.{}", std::process::id());
+        let first = SingleInstance::acquire_named(&unique).expect("first mutex acquire");
+        assert!(
+            SingleInstance::acquire_named(&unique).is_err(),
+            "second instance must be refused"
+        );
         drop(first);
-        let _reacquired = SingleInstance::acquire().expect("released mutex can be reacquired");
+        let _reacquired = SingleInstance::acquire_named(&unique).expect("released mutex can be reacquired");
     }
 
     #[test]
