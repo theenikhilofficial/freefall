@@ -88,6 +88,40 @@ pub fn low_mic_warning(max_dbfs: f32) -> Option<&'static str> {
     (max_dbfs < LOW_MIC_THRESHOLD_DBFS).then_some(LOW_MIC_WARNING)
 }
 
+/// Choose the speech-to-text spec the brain should run:
+/// 1. explicit `configured_stt` if non-empty,
+/// 2. `"whisper-local"` if `local_whisper` is toggled on,
+/// 3. `"gemini:<model>"` when the user chose Gemini (reuses `GEMINI_API_KEY` cleanly),
+/// 4. `"whisper:small"` if installed locally on disk, else `""`.
+pub fn resolve_effective_stt(
+    provider: &str,
+    model: &str,
+    configured_stt: &str,
+    local_whisper: bool,
+    has_local_whisper_small: bool,
+) -> String {
+    let explicit = configured_stt.trim();
+    if !explicit.is_empty() {
+        return explicit.to_string();
+    }
+    if local_whisper {
+        return "whisper-local".to_string();
+    }
+    if provider_by_name(provider).vendor == "gemini" {
+        let m = model.trim();
+        let chosen = if m.is_empty() {
+            default_model_for_provider("Gemini")
+        } else {
+            m
+        };
+        return format!("gemini:{chosen}");
+    }
+    if has_local_whisper_small {
+        return "whisper:small".to_string();
+    }
+    String::new()
+}
+
 /// Default model name shown when a provider is selected (matches README + core).
 pub fn default_model_for_provider(provider: &str) -> &'static str {
     provider_by_name(provider).default_model
@@ -275,5 +309,20 @@ mod tests {
         assert_eq!(ollama, vec!["qwen2.5vl:7b", "qwen3:4b"]);
         let cat = parse_catalog_models_json(r#"{"models":[{"id":"google/gemini-3.1-flash-lite"}]}"#).unwrap();
         assert_eq!(cat, vec!["google/gemini-3.1-flash-lite"]);
+    }
+
+    #[test]
+    fn resolve_effective_stt_uses_explicit_gemini_or_local_whisper() {
+        assert_eq!(
+            resolve_effective_stt("Gemini", "", "parakeet:v3", false, true),
+            "parakeet:v3"
+        );
+        assert_eq!(resolve_effective_stt("Demo", "", "", true, false), "whisper-local");
+        assert_eq!(
+            resolve_effective_stt("Gemini", "", "", false, false),
+            "gemini:gemini-3.1-flash-lite"
+        );
+        assert_eq!(resolve_effective_stt("Demo", "", "", false, true), "whisper:small");
+        assert_eq!(resolve_effective_stt("Demo", "", "", false, false), "");
     }
 }

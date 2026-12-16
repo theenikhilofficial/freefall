@@ -12,6 +12,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::audio::{AudioSource, SILENCE_DBFS};
 use crate::backend::Backends;
 use crate::fakes;
 use crate::privacy::{CaptureScope, TargetBinding};
@@ -165,6 +166,53 @@ pub fn run_with_output(
     if a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
+    let mut c = start_client(client_name, a, backends, hooks, &mut output)?;
+    let outcome = match &a.text {
+        None => Ok(()), // a connection check
+        Some(text) => {
+            c.send_text(text)?;
+            let start = Instant::now();
+            wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
+        }
+    };
+    finish_client_output(&mut c, outcome, output)
+}
+
+/// Connect, capture screen, stream a recorded utterance from `source`, send
+/// `input.audio.end` with optional `pointer`, and run until task completion or stop.
+/// Returns the peak input level in dBFS observed while streaming.
+pub fn run_audio_with_output(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    hooks: RunHooks,
+    source: &mut dyn AudioSource,
+    pointer: Option<[f64; 2]>,
+    mut output: impl FnMut(String),
+) -> Result<f32, String> {
+    let mut c = start_client(client_name, a, backends, hooks, &mut output)?;
+    let mut peak_dbfs = SILENCE_DBFS;
+    while let Some(chunk) = source.next_chunk().map_err(|e| e.to_string())? {
+        peak_dbfs = peak_dbfs.max(source.level_dbfs());
+        c.poll_user()?;
+        if c.stopped() {
+            return finish_client_output(&mut c, Ok(()), output).map(|()| peak_dbfs);
+        }
+        c.send_audio(&chunk)?;
+    }
+    c.end_audio(pointer)?;
+    let start = Instant::now();
+    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds.max(1)), || start.elapsed());
+    finish_client_output(&mut c, outcome, output).map(|()| peak_dbfs)
+}
+
+fn start_client(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    hooks: RunHooks,
+    output: &mut dyn FnMut(String),
+) -> Result<Client<WsTransport>, String> {
     let mut cfg = ClientConfig::new(client_name);
     cfg.mode = a.mode;
     if let Some(name) = &a.private {
@@ -180,14 +228,14 @@ pub fn run_with_output(
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     c.capture_once()?;
-    let outcome = match &a.text {
-        None => Ok(()), // a connection check
-        Some(text) => {
-            c.send_text(text)?;
-            let start = Instant::now();
-            wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
-        }
-    };
+    Ok(c)
+}
+
+fn finish_client_output<T: Transport>(
+    c: &mut Client<T>,
+    outcome: Result<(), String>,
+    mut output: impl FnMut(String),
+) -> Result<(), String> {
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -240,6 +288,10 @@ fn wait_for_task<T: Transport>(
                 "stopped" => return Err("task stopped".into()),
                 _ => {}
             }
+        } else if let Some(BrainEvent::Error(e)) = event
+            && (e.code == "audio" || e.code == "audio_empty" || e.code == "audio_busy")
+        {
+            return Err(e.message);
         }
         // A read can cross both the refresh interval and the task timeout.
         let now = elapsed();
@@ -322,5 +374,37 @@ mod tests {
                 .as_deref(),
             Some("FixtureApp")
         );
+    }
+
+    #[test]
+    fn wait_for_task_surfaces_audio_error_immediately() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, _) = fakes::backends(None);
+        let mut c = Client::new(ClientConfig::new("test"), transport, backends);
+        brain
+            .send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s_1"),
+                0.0,
+                1,
+                &json!({"session": "s_1", "brain": "test"}),
+            ))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        brain
+            .send_text(encode(
+                ev::ERROR,
+                Some("s_1"),
+                0.5,
+                2,
+                &json!({"code": "audio", "message": "No speech heard"}),
+            ))
+            .unwrap();
+        let err = wait_for_task(&mut c, Duration::from_secs(30), || Duration::ZERO).unwrap_err();
+        assert_eq!(err, "No speech heard");
     }
 }
